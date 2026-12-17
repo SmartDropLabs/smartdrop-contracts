@@ -209,6 +209,16 @@ pub struct ConfigSuggestions {
     pub suggestions: Vec<ConfigSuggestion>,
 }
 
+/// Public configuration transparency snapshot for a registered pool (#719).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConfigTransparency {
+    pub pool_id: u32,
+    pub record: PoolRecord,
+    pub risk_score: u32,
+    pub suggestions: Vec<ConfigSuggestion>,
+}
+
 /// Sort keys supported by `list_pools_sorted`.
 #[contracttype]
 #[derive(Copy, Clone, Debug, PartialEq)]
