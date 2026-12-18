@@ -815,6 +815,28 @@ fn test_beneficiary_getter_tracks_transfer_beneficiary() {
 }
 
 #[test]
+fn test_transfer_beneficiary_requires_current_beneficiary_auth() {
+    let t = setup(50, 200, 1_000);
+    let new_beneficiary = Address::generate(&t.env);
+
+    t.env.mock_auths(&[MockAuth {
+        address: &t.admin,
+        invoke: &MockAuthInvoke {
+            contract: &t.contract_id,
+            fn_name: "transfer_beneficiary",
+            args: vec![&t.env, new_beneficiary.clone()],
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(t
+        .client
+        .try_transfer_beneficiary(&new_beneficiary)
+        .is_err());
+    assert_eq!(t.client.beneficiary(), t.beneficiary);
+}
+
+#[test]
 fn test_update_vesting_schedule_changes_dates_without_reducing_vested_amount() {
     let t = setup(0, 200, 1_000);
     let mut schedule = t.client.get_vesting_schedule();
