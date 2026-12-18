@@ -261,9 +261,17 @@ the `VestingOverview` fields above.
 ## Errors
 
 `VestingError`: `AlreadyInitialized` (1), `NotInitialized` (2), `NotRevocable` (3),
-`AlreadyRevoked` (4), `Unauthorized` (5), `TotalAmountTooLarge` (6), `ArithmeticOverflow` (7),
-`InvalidInput` (8), `InsufficientBalance` (9), `TreasuryNotConfigured` (10), `InvalidAmount` (11),
-`InvalidSchedule` (12, a schedule longer than 365 days; see [Schedule limits](#schedule-limits)).
+`AlreadyRevoked` (4, returned by `revoke()` when called a second time on a
+schedule that is already revoked), `Unauthorized` (5), `TotalAmountTooLarge` (6),
+`ArithmeticOverflow` (7), `InvalidInput` (8), `InsufficientBalance` (9),
+`TreasuryNotConfigured` (10), `InvalidAmount` (11), `InvalidSchedule` (12, a
+schedule longer than 365 days; see [Schedule limits](#schedule-limits)).
+
+`released_amount` always reflects only tokens actually transferred by
+`release()`/`release_all()`/`migrate_schedule` — it is never adjusted by
+`revoke()` or `emergency_withdraw()`. `vested_amount` and `releasable`, by
+contrast, freeze at the vested amount captured at revoke time (or 0 after
+`emergency_withdraw`), per `test_vested_amount_frozen_after_revoke`.
 
 ## Deployment caveat
 
