@@ -348,6 +348,15 @@ fn test_initialize_rejects_zero_wasm_hash() {
 }
 
 #[test]
+fn test_initialize_accepts_u256_max_wasm_hash() {
+    let (env, client) = setup_uninitialized();
+    let admin = Address::generate(&env);
+    let max_hash = BytesN::from_array(&env, &[0xffu8; 32]);
+    client.initialize(&admin, &max_hash);
+    assert_eq!(client.pool_wasm_hash(), max_hash);
+}
+
+#[test]
 fn test_set_pool_wasm_hash_rejects_zero_hash() {
     let t = setup();
     let zero_hash = BytesN::from_array(&t.env, &[0u8; 32]);
