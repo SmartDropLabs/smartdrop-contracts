@@ -6,6 +6,7 @@ mod mock_fee_token;
 #[cfg(test)]
 mod mock_reentrant_token;
 mod types;
+mod whitelist_limits;
 
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, Executable, Vec,
@@ -22,6 +23,7 @@ pub use types::{
     MultiplierBreakdown, MultiplierData, MultiplierOptimization, PoolError, PoolInfo,
     Transparency, UserSummary,
 };
+pub use whitelist_limits::MAX_WHITELIST_BATCH_SIZE;
 
 // Expose compiled WASM bytes so sibling crates (e.g. `factory`) can upload the
 // real farming-pool contract in their integration tests via:
@@ -2240,11 +2242,12 @@ impl FarmingPool {
         Ok(ListWhitelistedResponse { users: page, total })
     }
 
-    /// Admin: batch add multiple `users` to the whitelist. Capped at 50 addresses per call. Admin must authorise.
+    /// Admin: batch add multiple `users` to the whitelist. Capped at
+    /// `MAX_WHITELIST_BATCH_SIZE` addresses per call. Admin must authorise.
     pub fn batch_add_to_whitelist(env: Env, users: Vec<Address>) -> Result<(), PoolError> {
         require_initialized(&env)?;
         get_admin(&env)?.require_auth();
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         bump_instance(&env);
@@ -2263,7 +2266,8 @@ impl FarmingPool {
         Ok(())
     }
 
-    /// Admin: batch remove multiple `users` from the whitelist. Capped at 50 addresses per call. Admin must authorise.
+    /// Admin: batch remove multiple `users` from the whitelist. Capped at
+    /// `MAX_WHITELIST_BATCH_SIZE` addresses per call. Admin must authorise.
     ///
     /// Mirrors `batch_add_to_whitelist` so admins who need to revoke many
     /// users do not have to issue one `remove_from_whitelist` call per user,
@@ -2271,7 +2275,7 @@ impl FarmingPool {
     pub fn batch_remove_from_whitelist(env: Env, users: Vec<Address>) -> Result<(), PoolError> {
         require_initialized(&env)?;
         get_admin(&env)?.require_auth();
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         bump_instance(&env);
@@ -3811,7 +3815,7 @@ impl FarmingPool {
         let admin = get_admin(&env)?;
         admin.require_auth();
 
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         if reward_per_user <= 0 {

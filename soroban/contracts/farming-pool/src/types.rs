@@ -20,7 +20,10 @@ pub enum PoolError {
     Paused = 10,
     /// Returned by `accept_admin` when no admin handoff is pending.
     NoPendingAdmin = 11,
-    /// Returned by `batch_add_to_whitelist` or `batch_remove_from_whitelist` when batch exceeds 50 users.
+    /// Returned by `batch_add_to_whitelist` or `batch_remove_from_whitelist`
+    /// when a batch exceeds `MAX_WHITELIST_BATCH_SIZE` (50) users. Soroban
+    /// contract errors are numeric codes and do not carry a dynamic limit
+    /// payload; clients can use the exported constant when handling this error.
     BatchTooLarge = 12,
     /// Returned when a supplied amount is zero or negative.
     InvalidAmount = 13,

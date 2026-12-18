@@ -176,7 +176,12 @@ fn test_double_initialize_returns_error() {
 #[test]
 fn test_token_getter_returns_initialized_token_address() {
     let t = setup(0, 100, 1_000);
-    assert_eq!(t.client.token(), t.token_address);
+    let stored_token = t.client.token();
+    assert_eq!(stored_token, t.token_address);
+    assert_eq!(
+        TokenClient::new(&t.env, &stored_token).balance(&t.contract_id),
+        1_000
+    );
 }
 
 #[test]
