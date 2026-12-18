@@ -1848,3 +1848,19 @@ fn test_get_vesting_schedule_history_tracks_lifecycle_and_paginates() {
     assert_eq!(page.events.len(), 1);
     assert_eq!(page.events.get(0).unwrap().action, symbol_short!("revoked"));
 }
+
+#[test]
+fn test_vested_amount_at_cliff_equals_start_vs_cliff_equals_start_plus_one() {
+    // #831: `cliff == start` collapses to "no lockup" (vesting begins
+    // immediately, proportional to elapsed time), while `cliff == start + 1`
+    // must still hard-block vesting for the one ledger before the cliff is
+    // reached.
+    let no_cliff = setup(0, 100, 1_000);
+    advance_ledgers(&no_cliff.env, 1);
+    assert_eq!(no_cliff.client.vested_amount(), 10);
+
+    let one_ledger_cliff = setup(1, 100, 1_000);
+    assert_eq!(one_ledger_cliff.client.vested_amount(), 0);
+    advance_ledgers(&one_ledger_cliff.env, 1);
+    assert!(one_ledger_cliff.client.vested_amount() > 0);
+}
