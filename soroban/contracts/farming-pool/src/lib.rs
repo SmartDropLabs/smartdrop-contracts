@@ -4535,4 +4535,12 @@ impl FarmingPool {
             calculation_breakdown: breakdown,
         })
     }
+
+    /// Alias with an explicit reward-oriented name for SDKs and explorers.
+    pub fn get_reward_multiplier_transparency(
+        env: Env,
+        user: Address,
+    ) -> Result<Transparency, PoolError> {
+        Self::get_multiplier_transparency(env, user)
+    }
 }
