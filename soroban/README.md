@@ -24,3 +24,9 @@ so the first valid initializer permanently controls the resulting schedule.
 Deployment tooling must batch deployment and initialization in one atomic
 Stellar transaction. Do not expose an uninitialized wallet between those
 operations or submit them as separate transactions.
+
+## Batch pool creation (`create_pools_batch`)
+
+`Factory::create_pools_batch` provides strict **all-or-nothing** semantics (#815):
+- Empty (`EmptyBatch`) and oversized (`BatchTooLarge`, `> MAX_BATCH_SIZE`) inputs fail before any deployment occurs.
+- Every entry in `pools` runs full validation and deployment inside a single Soroban invocation, so any invalid entry or deployment failure rolls back all earlier pools created in the same call with zero partial state persisted.

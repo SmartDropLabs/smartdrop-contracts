@@ -644,3 +644,23 @@ fn test_lock_assets_rejects_reentrant_withdraw_credits_call() {
     // recorded correctly.
     assert_eq!(client.get_user_position(&user).unwrap().amount, 1_000);
 }
+
+#[test]
+fn test_set_boost_distinguishes_zero_vs_over_100_allocation() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &STAKE_AMOUNT);
+    t.client.stake(&user, &STAKE_AMOUNT);
+
+    assert_eq!(
+        t.client.try_set_boost(&user, &0u32),
+        Err(Ok(PoolError::ZeroAllocation))
+    );
+    assert_eq!(
+        t.client.try_set_boost(&user, &101u32),
+        Err(Ok(PoolError::InvalidAllocation))
+    );
+
+    t.client.set_boost(&user, &1u32);
+    t.client.set_boost(&user, &100u32);
+}
