@@ -156,6 +156,11 @@ Emitted by `set_credit_rate`.
 | `new_rate` | `i128` | Credit rate after the update. |
 | `ledger_sequence` | `u32` | The ledger sequence at the time of the update. |
 
+Every call also appends a `CreditRateEvent` to on-chain persistent storage,
+readable via `get_credit_rate_history`. That history is a storage-backed
+query, not a pubsub event, so it has no topic of its own — `rate_set` above
+is the only emitted event name for credit-rate changes.
+
 ### `lock_set`
 Emitted by `set_min_lock_period`.
 
