@@ -45,6 +45,20 @@ fn advance_ledgers(env: &Env, by: u32) {
 }
 
 #[test]
+fn test_batch_add_to_whitelist_limit_error_uses_exported_maximum() {
+    let t = setup();
+    let mut users = soroban_sdk::Vec::new(&t.env);
+    for _ in 0..=MAX_WHITELIST_BATCH_SIZE {
+        users.push_back(Address::generate(&t.env));
+    }
+
+    assert_eq!(
+        t.client.try_batch_add_to_whitelist(&users),
+        Err(Ok(PoolError::BatchTooLarge))
+    );
+}
+
+#[test]
 fn test_tier_multiplier_thresholds() {
     let t = setup();
 

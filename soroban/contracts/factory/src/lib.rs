@@ -1973,6 +1973,12 @@ impl Factory {
     /// 4. Updates the secondary `PoolsByWasmHash` index and increments `UpgradeCount`.
     /// 5. Emits a `pool_upg` event with old and new WASM hashes for full auditability.
     ///
+    /// If `new_wasm_hash` matches the pool record's current `wasm_hash`, the
+    /// call returns `PoolUpgradeFailed` without invoking the pool. This error
+    /// code does not include either hash; clients that need to distinguish a
+    /// no-op upgrade from an invocation failure should compare the proposed
+    /// hash with the pool record's `wasm_hash` before calling.
+    ///
     /// Furthermore, if the deployed pool does not support upgrades (e.g. an older
     /// deployment lacking an `upgrade` entry point) or if invocation fails, `try_invoke_contract`
     /// catches the failure and returns a typed `PoolUpgradeFailed` error instead of panicking.
