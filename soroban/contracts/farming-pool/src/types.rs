@@ -297,6 +297,11 @@ pub struct UserSummary {
     pub is_whitelisted: bool,
     /// Ledger at which the locked position unlocks (or 0 if none).
     pub unlock_ledger: u32,
+    /// Credits from the user's flexible stake that are withdrawable right now
+    /// via `withdraw_credits` — the already-banked amount plus accrual since
+    /// the last checkpoint. Zero if the user has no active flexible stake,
+    /// even if they hold historical banked credits from a closed one (#778).
+    pub pending_withdrawable_credits: i128,
 }
 
 /// Detailed breakdown of a user's current reward multiplier (#640).

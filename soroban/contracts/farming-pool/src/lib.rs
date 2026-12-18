@@ -3116,6 +3116,17 @@ impl FarmingPool {
         let boost_allocation = get_user_boost(&env, &user).unwrap_or(0);
         let is_whitelisted = is_user_whitelisted(&env, &user);
 
+        // Amount `withdraw_credits` would currently pay out: the banked
+        // balance plus accrual since the last checkpoint on an active
+        // flexible stake. No active stake means nothing is withdrawable yet,
+        // even if the user holds historical banked credits (#778).
+        let pending_withdrawable_credits = get_user_stake(&env, &user)
+            .map(|stake| {
+                stake.credits_banked
+                    + compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+            })
+            .unwrap_or(0);
+
         Ok(UserSummary {
             staked_amount,
             locked_amount,
@@ -3123,6 +3134,7 @@ impl FarmingPool {
             boost_allocation,
             is_whitelisted,
             unlock_ledger,
+            pending_withdrawable_credits,
         })
     }
 
