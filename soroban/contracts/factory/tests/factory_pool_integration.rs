@@ -554,3 +554,33 @@ fn tvl_views_reject_unknown_pool() {
         Err(Ok(FactoryError::PoolNotFound))
     );
 }
+
+/// #811: pausing pool creation blocks `create_pool`, and unpausing restores it.
+#[test]
+fn create_pool_pause_then_unpause_lifecycle() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(token_admin);
+
+    let wasm_hash = env.deployer().upload_contract_wasm(FARMING_POOL_WASM);
+    let factory_addr = env.register(Factory, ());
+    let factory_client = FactoryClient::new(&env, &factory_addr);
+    factory_client.initialize(&admin, &wasm_hash);
+
+    factory_client.pause_pool_creation();
+    assert_eq!(
+        factory_client.try_create_pool(&asset.address(), &17_280u128, &1u32, &1u64, &0i128),
+        Err(Ok(FactoryError::PoolCreationPaused))
+    );
+
+    factory_client.unpause_pool_creation();
+    let pool_id = factory_client.create_pool(&asset.address(), &17_280u128, &1u32, &1u64, &0i128);
+    assert_eq!(pool_id, 0);
+    let record = factory_client.get_pool(&pool_id);
+    assert_eq!(record.asset, asset.address());
+    let pool_client = FarmingPoolClient::new(&env, &record.address);
+    assert_eq!(pool_client.admin(), admin);
+}

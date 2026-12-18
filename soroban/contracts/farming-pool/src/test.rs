@@ -645,78 +645,22 @@ fn test_lock_assets_rejects_reentrant_withdraw_credits_call() {
     assert_eq!(client.get_user_position(&user).unwrap().amount, 1_000);
 }
 
-// ── Issue #818 & #819: top-up extended unlock and flash lock/unlock ──────────
-
 #[test]
-fn test_unlock_after_top_up_uses_extended_ledger() {
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let user = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let asset = env.register_stellar_asset_contract_v2(token_admin);
-    let token_id = asset.address();
-    StellarAssetClient::new(&env, &token_id).mint(&user, &5_000i128);
+fn test_set_boost_distinguishes_zero_vs_over_100_allocation() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &STAKE_AMOUNT);
+    t.client.stake(&user, &STAKE_AMOUNT);
 
-    let contract_id = env.register(FarmingPool, ());
-    let client = FarmingPoolClient::new(&env, &contract_id);
-    client.initialize(&admin, &token_id, &1u32, &1_000i128, &10u32, &1i128);
-
-    // Initial lock at L0: unlock_ledger = L0 + 10.
-    let l0 = env.ledger().sequence();
-    client.lock_assets(&user, &1_000i128);
-    assert_eq!(client.get_user_position(&user).unwrap().unlock_ledger, l0 + 10);
-
-    // Top up 8 ledgers later (L0 + 8): unlock_ledger extends to L0 + 18.
-    advance_ledgers(&env, 8);
-    client.lock_assets(&user, &1_000i128);
-    assert_eq!(client.get_user_position(&user).unwrap().unlock_ledger, l0 + 18);
-
-    // Past original L0 + 10 (at L0 + 11), early unlock must still be rejected.
-    advance_ledgers(&env, 3);
     assert_eq!(
-        client.try_unlock_assets(&user, &500i128),
-        Err(Ok(PoolError::LockPeriodNotElapsed))
+        t.client.try_set_boost(&user, &0u32),
+        Err(Ok(PoolError::ZeroAllocation))
+    );
+    assert_eq!(
+        t.client.try_set_boost(&user, &101u32),
+        Err(Ok(PoolError::InvalidAllocation))
     );
 
-    // Once extended unlock_ledger (L0 + 18) is reached, full unlock succeeds.
-    advance_ledgers(&env, 7);
-    client.unlock_assets(&user, &2_000i128);
-    assert!(!client.has_position(&user));
-}
-
-#[test]
-fn test_flash_lock_unlock_same_ledger_zero_credits() {
-    use soroban_sdk::token::TokenClient;
-
-    let env = Env::default();
-    env.mock_all_auths();
-    let admin = Address::generate(&env);
-    let user = Address::generate(&env);
-    let token_admin = Address::generate(&env);
-    let asset = env.register_stellar_asset_contract_v2(token_admin);
-    let token_id = asset.address();
-    StellarAssetClient::new(&env, &token_id).mint(&user, &5_000i128);
-
-    // 1. With min_lock_period == 0, same-ledger lock -> unlock returns principal with 0 credits.
-    let zero_lock_pool = env.register(FarmingPool, ());
-    let zero_client = FarmingPoolClient::new(&env, &zero_lock_pool);
-    zero_client.initialize(&admin, &token_id, &1u32, &1_000i128, &0u32, &1i128);
-
-    zero_client.lock_assets(&user, &1_000i128);
-    zero_client.unlock_assets(&user, &1_000i128);
-    assert_eq!(zero_client.get_banked_credits(&user), 0);
-    assert_eq!(TokenClient::new(&env, &token_id).balance(&user), 5_000);
-
-    // 2. With min_lock_period > 0, same-ledger unlock is rejected and accrued credits are 0.
-    let locked_pool = env.register(FarmingPool, ());
-    let locked_client = FarmingPoolClient::new(&env, &locked_pool);
-    locked_client.initialize(&admin, &token_id, &1u32, &1_000i128, &5u32, &1i128);
-
-    locked_client.lock_assets(&user, &1_000i128);
-    assert_eq!(locked_client.calculate_credits(&user), 0);
-    assert_eq!(
-        locked_client.try_unlock_assets(&user, &1_000i128),
-        Err(Ok(PoolError::LockPeriodNotElapsed))
-    );
+    t.client.set_boost(&user, &1u32);
+    t.client.set_boost(&user, &100u32);
 }

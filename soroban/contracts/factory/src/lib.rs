@@ -138,10 +138,10 @@ fn daily_rate_to_credit_rate(daily_rate: u128) -> Result<i128, FactoryError> {
     Ok(credit_rate)
 }
 
-/// Publishes a `pool_gap` event for a pool ID below `PoolCount` whose record is
-/// missing from storage (expired or never written), so callers and indexers
-/// can see gaps in the registry instead of the ID being skipped silently
-/// (issue #325).
+/// Publishes a `pool_gap` event (HIGH operator severity) for a pool ID below
+/// `PoolCount` whose record is missing from storage (expired or never written),
+/// so callers and indexers detect registry corruption/archival instead of
+/// skipping the ID silently (#325, #809).
 fn publish_pool_gap(env: &Env, pool_id: u32) {
     #[allow(deprecated)]
     env.events().publish(
@@ -1667,6 +1667,30 @@ impl Factory {
             .unwrap_or_else(|| vec![&env]))
     }
 
+    /// Return a paginated slice of pool IDs created by `admin` (#813).
+    ///
+    /// Preserves creation order. `limit == 0` defaults to `20`, and values above
+    /// `20` are capped at `20` to keep storage reads bounded for large registries.
+    pub fn get_pools_by_admin_paged(
+        env: Env,
+        admin: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<u32>, FactoryError> {
+        let all = Self::get_pools_by_admin(env.clone(), admin)?;
+        let total = all.len();
+        if offset >= total {
+            return Ok(vec![&env]);
+        }
+        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let end = offset.saturating_add(capped_limit).min(total);
+        let mut page = vec![&env];
+        for i in offset..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        Ok(page)
+    }
+
     /// Return the number of pools created by `admin` (#236).
     ///
     /// Equivalent to `get_pools_by_admin(admin).len()`, exposed directly so
@@ -1952,6 +1976,15 @@ impl Factory {
     /// Furthermore, if the deployed pool does not support upgrades (e.g. an older
     /// deployment lacking an `upgrade` entry point) or if invocation fails, `try_invoke_contract`
     /// catches the failure and returns a typed `PoolUpgradeFailed` error instead of panicking.
+    ///
+    /// # Errors (#810)
+    /// * Host `Error(Auth, InvalidAction)` if caller is not the factory admin (`admin.require_auth()`).
+    /// * `FactoryError::NotInitialized` (`2`) if the factory is uninitialized.
+    /// * `FactoryError::PoolNotFound` (`7`) if `pool_id` does not exist.
+    /// * `FactoryError::PoolAdminMismatch` (`9`) if the pool's admin differs from the factory's admin.
+    /// * `FactoryError::PoolUpgradeFailed` (`10`) if `new_wasm_hash == record.wasm_hash` or pool invocation fails.
+    /// * `FactoryError::InvalidWasmHash` (`14`) if `new_wasm_hash` is all zeros.
+    /// * `FactoryError::InvalidAdmin` (`16`) if stored factory admin is the zero address.
     pub fn upgrade_pool(
         env: Env,
         pool_id: u32,
@@ -2580,8 +2613,13 @@ impl Factory {
     }
 
     /// Create multiple pools atomically using the same validation and setup as
-    /// `create_pool`. If any item is invalid, the transaction rolls back every
-    /// pool created earlier in this batch.
+    /// `create_pool` (#815).
+    ///
+    /// **All-or-nothing atomicity (no partial success):** pre-batch checks
+    /// (`EmptyBatch`, `BatchTooLarge`) and per-item `validate_metadata` run
+    /// with Soroban transaction atomicity. If any pool parameter or deployment
+    /// in `pools` fails, the entire transaction reverts and rolls back every pool
+    /// deployed earlier in the same batch; partial batches are never persisted.
     pub fn create_pools_batch(env: Env, pools: Vec<PoolParams>) -> Result<Vec<u32>, FactoryError> {
         require_initialized(&env)?;
         let admin = load_admin(&env)?;

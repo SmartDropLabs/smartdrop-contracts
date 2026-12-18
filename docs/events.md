@@ -50,6 +50,18 @@ Emitted by `upgrade_pool` after hot-swapping one registered pool's WASM.
 | `pool_address` | `Address` | Contract address of the upgraded pool. |
 | `new_wasm_hash` | `BytesN<32>` | The WASM hash the pool was upgraded to. |
 
+#### `upgrade_pool` Rejection & Error Mapping (#810)
+
+| Condition | Result / Code | Description |
+| :--- | :--- | :--- |
+| Non-factory-admin caller | Host auth error (`InvalidAction`) | Triggered by `admin.require_auth()` before `upgrade_pool_inner` runs; caller is not the current factory admin. |
+| Factory not initialized | `FactoryError::NotInitialized` (`2`) | `initialize` has not been called yet. |
+| Unknown `pool_id` | `FactoryError::PoolNotFound` (`7`) | No `PoolRecord` stored at `DataKey::Pool(pool_id)`. |
+| Pool admin != factory admin | `FactoryError::PoolAdminMismatch` (`9`) | Pool admin diverged from factory admin via independent `transfer_admin`. |
+| Same hash / missing `upgrade` / call failure | `FactoryError::PoolUpgradeFailed` (`10`) | Target pool rejected `upgrade`, lacks an `upgrade` entry point, or already runs `new_wasm_hash`. |
+| All-zero `new_wasm_hash` | `FactoryError::InvalidWasmHash` (`14`) | `new_wasm_hash` is `[0u8; 32]`. |
+| Stored factory admin is zero address | `FactoryError::InvalidAdmin` (`16`) | Defense-in-depth check before authenticating admin. |
+
 ### `wasm_set`
 Emitted by `set_pool_wasm_hash` when the WASM hash used for *future* `create_pool` deployments changes.
 
@@ -71,6 +83,17 @@ Emitted by `refresh_pool_ttls` after extending pool-record TTLs, so off-chain mo
 | :--- | :--- | :--- |
 | `start_id` | `u32` | First pool ID in the refreshed range (inclusive). |
 | `end` | `u32` | One past the last pool ID in the refreshed range (exclusive). |
+
+### `pool_gap`
+Emitted by `list_pools`, `list_pools_sorted`, and `get_pools_by_asset*` whenever a `pool_id < PoolCount` has no `PoolRecord` in persistent storage (#809).
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("factory"), symbol_short!("pool_gap"))`
+* **Payload:** `pool_id: u32` — bare value, missing pool ID.
+* **Operator Severity:** **HIGH (Data-Integrity / Archival Alert)** — missing pool records below `PoolCount` indicate unexpected ledger archival (expired persistent TTL) or state corruption.
+* **Operator Remediation:**
+  1. Alert on any `(factory, pool_gap)` emission and inspect `DataKey::Pool(pool_id)` on Soroban RPC to confirm whether the entry is archived vs missing.
+  2. If archived, submit a `RestoreFootprint` transaction for `DataKey::Pool(pool_id)` via Soroban CLI/RPC and immediately run `refresh_pool_ttls(pool_id, 20)`.
+  3. Audit keeper cron cadence to ensure `refresh_pool_ttls` runs well within every 45-day window across `[0, PoolCount)`.
 
 ---
 
@@ -155,6 +178,11 @@ Emitted by `set_credit_rate`.
 | `old_rate` | `i128` | Credit rate before the update. |
 | `new_rate` | `i128` | Credit rate after the update. |
 | `ledger_sequence` | `u32` | The ledger sequence at the time of the update. |
+
+Every call also appends a `CreditRateEvent` to on-chain persistent storage,
+readable via `get_credit_rate_history`. That history is a storage-backed
+query, not a pubsub event, so it has no topic of its own — `rate_set` above
+is the only emitted event name for credit-rate changes.
 
 ### `lock_set`
 Emitted by `set_min_lock_period`.

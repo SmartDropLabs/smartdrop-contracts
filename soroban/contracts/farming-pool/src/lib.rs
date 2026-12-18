@@ -2524,16 +2524,23 @@ impl FarmingPool {
         Ok(credits)
     }
 
-    /// Admin sets a user's boost allocation (0-100%). Requires an active
+    /// Admin sets a user's boost allocation (`1-100%`). Requires an active
     /// flexible `UserStake` for `user` (#285): boosting an address with no
     /// stake is rejected with `NoActiveStake` instead of storing an inert
     /// allocation. A time-locked `Position` alone does not satisfy this —
-    /// boost only accrues via the `UserStake` path. Set to 0 to clear boost.
+    /// boost only accrues via the `UserStake` path.
+    ///
+    /// Validation errors (#817):
+    /// * `ZeroAllocation` if `allocation_pct == 0`
+    /// * `InvalidAllocation` if `allocation_pct > 100`
     pub fn set_boost(env: Env, user: Address, allocation_pct: u32) -> Result<(), PoolError> {
         require_initialized(&env)?;
         require_staking_not_paused(&env)?;
         get_admin(&env)?.require_auth();
-        if allocation_pct == 0 || allocation_pct > 100 {
+        if allocation_pct == 0 {
+            return Err(PoolError::ZeroAllocation);
+        }
+        if allocation_pct > 100 {
             return Err(PoolError::InvalidAllocation);
         }
         bump_instance(&env);
@@ -3296,8 +3303,14 @@ impl FarmingPool {
         let mut count = 0u32;
         while index < all.len() && count < limit {
             page.push_back(all.get(index).unwrap());
-            index += 1;
-            count += 1;
+            index = match index.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+            count = match count.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
         }
 
         Ok(page)
@@ -3366,9 +3379,14 @@ impl FarmingPool {
     /// `start`: zero-based index of the first position to return.
     /// `limit`: maximum number of positions to return per call.
     ///
-    /// Returns a vector of `(Address, Position)` tuples. Call repeatedly with
-    /// increasing `start` until the returned vector is empty or has fewer than
-    /// `limit` elements to retrieve all positions.
+    /// Returns a vector of `(Address, Position)` tuples in **first-lock
+    /// insertion order** (the order users were added to `DataKey::LockedUsers`).
+    /// Topping up an existing position preserves its original index, and
+    /// full unlock/exit removes the user while keeping the relative order of
+    /// all remaining locked entries stable (#816).
+    ///
+    /// Call repeatedly with increasing `start` until the returned vector is
+    /// empty or has fewer than `limit` elements to retrieve all positions.
     ///
     /// This is useful for TVL calculations, analytics, and protocol health
     /// monitoring where off-chain systems need to iterate all stakers.
@@ -3401,8 +3419,14 @@ impl FarmingPool {
 
     /// Return a paginated list of whitelist history events.
     ///
-    /// `offset`: zero-based index of the first event to return.
-    /// `limit`: maximum number of events to return per call.
+    /// `offset`: zero-based index, in insertion order, of the first event to
+    /// return; events older than the cursor are skipped.
+    /// `limit`: maximum number of events to return in this call; fewer are
+    /// returned once the end of the history is reached.
+    ///
+    /// Returns a `WhitelistHistoryPage` containing the requested page and the
+    /// total number of recorded events. Call repeatedly with increasing
+    /// `offset` until `offset >= total` to retrieve the full history.
     pub fn get_whitelist_history(
         env: Env,
         offset: u32,

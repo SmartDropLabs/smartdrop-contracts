@@ -30,7 +30,7 @@ pub enum PoolError {
     InsufficientBalance = 15,
     /// Returned when the minimum lock period has not elapsed yet.
     LockPeriodNotElapsed = 16,
-    /// Returned when `set_boost` receives an `allocation_pct` outside 1-100.
+    /// Returned when `set_boost` or `import_multiplier` receives an `allocation_pct` above 100.
     InvalidAllocation = 17,
     ExceedsMaxStake = 18,
     /// Returned when `set_min_lock_period` exceeds `MAX_LOCK_PERIOD`.
@@ -51,6 +51,8 @@ pub enum PoolError {
     /// match the last recorded `new_multiplier` — a concurrent change occurred
     /// (#664).
     MultiplierRollbackConflict = 23,
+    /// Returned when `set_boost` receives an `allocation_pct` of 0 (#817).
+    ZeroAllocation = 24,
 }
 
 /// Per-user boost configuration returned by `get_boost_config`.
@@ -265,9 +267,9 @@ pub struct PoolInfo {
     pub total_banked_credits: i128,
     /// Credits distributed to all users since initialization, in stroops.
     pub total_distributed_credits: i128,
-    /// Current global credit rate.
+    /// Current global credit rate. Capped at `MAX_CREDIT_RATE` (10^8).
     pub credit_rate: i128,
-    /// Current global reward multiplier.
+    /// Current global reward multiplier. Capped at `MAX_GLOBAL_MULTIPLIER` (1_000).
     pub global_multiplier: u32,
     /// Minimum lock period in ledgers.
     pub min_lock_period: u32,
