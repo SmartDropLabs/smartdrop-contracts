@@ -76,7 +76,7 @@ clients already decoding it keep working. New consumers should prefer
 | `release_all()` | `beneficiary` | Convenience alias for `release()`. |
 | `revoke()` | `admin` | Only when `revocable` and not already revoked. |
 | `emergency_withdraw()` | `admin` | Break-glass: drains the raw balance and marks the schedule revoked. |
-| `transfer_beneficiary(...)` | `admin` | Rejects the zero address. |
+| `transfer_beneficiary(...)` | `admin` and current `beneficiary` | Both must authorize the change; rejects the zero address. |
 | `update_vesting_schedule(...)` | `admin` | Changes ledger dates only; cannot reduce vested rights or change the beneficiary, token, amount, or revocability. |
 | `accelerate_vesting(new_end_time)` | `admin` | Moves the end earlier while keeping it after the cliff; the argument is a ledger sequence, not a Unix timestamp. |
 | `transfer_admin(...)` | `admin` | Current admin only. |

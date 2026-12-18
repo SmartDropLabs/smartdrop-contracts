@@ -259,6 +259,9 @@ Emitted by `initialize` when the vesting schedule is created.
 
 ### `released`
 Emitted by `release` (and by `release_all`) whenever a nonzero amount is transferred to the beneficiary. A call with nothing to release emits nothing.
+`released_total` is the cumulative amount released after this call, not the
+amount transferred by this call; indexers can use it directly as the running
+total.
 
 * **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("released"))`
 * **Payload Structure (tuple order):**
