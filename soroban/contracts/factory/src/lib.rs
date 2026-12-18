@@ -126,10 +126,10 @@ fn daily_rate_to_credit_rate(daily_rate: u128) -> Result<i128, FactoryError> {
     Ok(credit_rate)
 }
 
-/// Publishes a `pool_gap` event for a pool ID below `PoolCount` whose record is
-/// missing from storage (expired or never written), so callers and indexers
-/// can see gaps in the registry instead of the ID being skipped silently
-/// (issue #325).
+/// Publishes a `pool_gap` event (HIGH operator severity) for a pool ID below
+/// `PoolCount` whose record is missing from storage (expired or never written),
+/// so callers and indexers detect registry corruption/archival instead of
+/// skipping the ID silently (#325, #809).
 fn publish_pool_gap(env: &Env, pool_id: u32) {
     #[allow(deprecated)]
     env.events().publish(
@@ -1964,6 +1964,15 @@ impl Factory {
     /// Furthermore, if the deployed pool does not support upgrades (e.g. an older
     /// deployment lacking an `upgrade` entry point) or if invocation fails, `try_invoke_contract`
     /// catches the failure and returns a typed `PoolUpgradeFailed` error instead of panicking.
+    ///
+    /// # Errors (#810)
+    /// * Host `Error(Auth, InvalidAction)` if caller is not the factory admin (`admin.require_auth()`).
+    /// * `FactoryError::NotInitialized` (`2`) if the factory is uninitialized.
+    /// * `FactoryError::PoolNotFound` (`7`) if `pool_id` does not exist.
+    /// * `FactoryError::PoolAdminMismatch` (`9`) if the pool's admin differs from the factory's admin.
+    /// * `FactoryError::PoolUpgradeFailed` (`10`) if `new_wasm_hash == record.wasm_hash` or pool invocation fails.
+    /// * `FactoryError::InvalidWasmHash` (`14`) if `new_wasm_hash` is all zeros.
+    /// * `FactoryError::InvalidAdmin` (`16`) if stored factory admin is the zero address.
     pub fn upgrade_pool(
         env: Env,
         pool_id: u32,
