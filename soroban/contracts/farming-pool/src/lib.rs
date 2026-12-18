@@ -1646,6 +1646,9 @@ impl FarmingPool {
         Ok(())
     }
 
+    /// Unlocks staked assets and emits `(user, amount, credits_earned,
+    /// total_credits)` (#842). `credits_earned` is the accrued delta of the
+    /// user's position; `total_credits` matches `total_credits_earned(user)`.
     pub fn unlock_assets(env: Env, user: Address, amount: i128) -> Result<(), PoolError> {
         user.require_auth();
         require_initialized(&env)?;
