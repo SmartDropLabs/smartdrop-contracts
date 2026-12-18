@@ -198,6 +198,18 @@ pub struct ScheduleHistoryPage {
     pub total: u32,
 }
 
+/// Complete, point-in-time schedule transparency view (#720).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduleTransparency {
+    pub schedule: VestingSchedule,
+    pub current_ledger: u32,
+    pub vested_amount: i128,
+    pub released_amount: i128,
+    pub releasable_amount: i128,
+    pub vested_bps: u32,
+}
+
 /// Vesting data for importing schedules (#702).
 /// This type bundles all the information needed to initialize a vesting wallet
 /// from external data, making it easier to import schedules from other sources.

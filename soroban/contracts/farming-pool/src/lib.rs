@@ -4464,7 +4464,7 @@ impl FarmingPool {
         Ok(())
     }
 
-    /// Return detailed breakdown of multiplier calculation for transparency (#676).
+    /// Return detailed breakdown of multiplier calculation for transparency (#676, #718).
     ///
     /// Provides a complete view of how a user's reward multiplier is calculated,
     /// including all intermediate values and the formula used. This allows users
