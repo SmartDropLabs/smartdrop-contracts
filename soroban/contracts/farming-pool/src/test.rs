@@ -507,3 +507,140 @@ fn test_get_multiplier_history_records_and_paginates_changes() {
     assert_eq!(page.events.get(0).unwrap().old_multiplier, 3);
     assert_eq!(page.events.get(0).unwrap().new_multiplier, 5);
 }
+
+// ── Issue #776: set_min_stake_amount publishes an audit event ──────────────
+
+#[test]
+fn test_set_min_stake_amount_emits_audit_event() {
+    use soroban_sdk::{symbol_short, testutils::Events, vec, IntoVal};
+
+    let t = setup();
+    let old = t.client.get_min_stake_amount();
+    t.client.set_min_stake_amount(&500i128);
+
+    assert_eq!(
+        t.env.events().all(),
+        vec![
+            &t.env,
+            (
+                t.client.address.clone(),
+                vec![
+                    &t.env,
+                    symbol_short!("pool").into_val(&t.env),
+                    symbol_short!("minst_set").into_val(&t.env),
+                ],
+                (old, 500i128).into_val(&t.env),
+            )
+        ]
+    );
+}
+
+// ── Issue #778: get_user_summary exposes pending withdrawable credits ──────
+
+#[test]
+fn test_get_user_summary_includes_pending_withdrawable_credits() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &1_000i128);
+
+    // No stake yet: nothing withdrawable.
+    assert_eq!(
+        t.client
+            .get_user_summary(&user)
+            .pending_withdrawable_credits,
+        0
+    );
+
+    t.client.stake(&user, &1_000i128);
+    advance_ledgers(&t.env, 10);
+
+    let summary = t.client.get_user_summary(&user);
+    let credits = t.client.get_credits(&user);
+    // With no prior banked history, pending withdrawable credits equal the
+    // accrued credits on the active stake, and match what withdraw_credits
+    // would actually pay out right now.
+    assert_eq!(summary.pending_withdrawable_credits, credits);
+    assert!(summary.pending_withdrawable_credits > 0);
+
+    let withdrawn = t.client.withdraw_credits(&user);
+    assert_eq!(withdrawn, summary.pending_withdrawable_credits);
+    assert_eq!(
+        t.client
+            .get_user_summary(&user)
+            .pending_withdrawable_credits,
+        0
+    );
+}
+
+// ── Issue #781: emergency_withdraw across staking/withdrawals pause combos ─
+
+#[test]
+fn test_emergency_withdraw_succeeds_across_staking_and_withdrawals_pause_matrix() {
+    // emergency_withdraw only gates on the global `Paused` flag, not the
+    // granular staking/withdrawals pause flags — it must succeed in every
+    // combination of those two as long as the pool itself is paused.
+    for (staking_paused, withdrawals_paused) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
+        let t = setup();
+        let user = Address::generate(&t.env);
+        StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &1_000i128);
+        t.client.stake(&user, &500i128);
+
+        // `pause()` sets all three flags; selectively unpause the granular
+        // ones to reach every (staking_paused, withdrawals_paused) cell while
+        // keeping the pool globally paused throughout.
+        t.client.pause();
+        if !staking_paused {
+            t.client.unpause_staking();
+        }
+        if !withdrawals_paused {
+            t.client.unpause_withdrawals();
+        }
+        assert!(t.client.is_paused());
+
+        let returned = t.client.emergency_withdraw(&user);
+        assert_eq!(returned, 500, "emergency_withdraw must still pay out");
+    }
+}
+
+// ── Issue #773: extend reentrancy coverage to withdraw_credits ─────────────
+
+#[test]
+fn test_lock_assets_rejects_reentrant_withdraw_credits_call() {
+    use super::mock_reentrant_token::{MockReentrantToken, MockReentrantTokenClient};
+    use soroban_sdk::{IntoVal, Symbol};
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let token_id = env.register(MockReentrantToken, ());
+    let token_client = MockReentrantTokenClient::new(&env, &token_id);
+
+    let contract_id = env.register(FarmingPool, ());
+    let client = FarmingPoolClient::new(&env, &contract_id);
+    client.initialize(&admin, &token_id, &1u32, &1_000i128, &1u32, &1i128);
+
+    token_client.configure(&contract_id, &user);
+    // Existing reentrancy coverage (#69) only exercises the default
+    // reentrant target, get_user_position. Point it at withdraw_credits
+    // instead — a state-mutating entry point of its own — so the same
+    // mid-transfer attack is proven to be rejected there too.
+    token_client.configure_reentrant_call(
+        &Symbol::new(&env, "withdraw_credits"),
+        &soroban_sdk::vec![&env, user.clone().into_val(&env)],
+    );
+
+    client.lock_assets(&user, &1_000i128);
+
+    assert!(
+        token_client.reentry_was_rejected(),
+        "reentrant withdraw_credits call during lock_assets should be rejected"
+    );
+    // The rejection doesn't abort the outer call: the position is still
+    // recorded correctly.
+    assert_eq!(client.get_user_position(&user).unwrap().amount, 1_000);
+}
