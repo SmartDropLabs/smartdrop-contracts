@@ -129,6 +129,19 @@ pub struct VestingOverview {
     pub version: u32,
 }
 
+/// A read-only, analytics-friendly view of the current vesting schedule.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduleTransparency {
+    pub schedule: VestingSchedule,
+    pub current_ledger: u32,
+    pub vested_amount: i128,
+    pub released_amount: i128,
+    pub releasable_amount: i128,
+    pub unvested_amount: i128,
+    pub vested_bps: u32,
+}
+
 /// Controls who may read this wallet's vesting progress via
 /// `get_vesting_overview_for` (#669).
 ///
@@ -183,6 +196,18 @@ pub struct ScheduleHistoryEntry {
 pub struct ScheduleHistoryPage {
     pub events: soroban_sdk::Vec<ScheduleHistoryEntry>,
     pub total: u32,
+}
+
+/// Complete, point-in-time schedule transparency view (#720).
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ScheduleTransparency {
+    pub schedule: VestingSchedule,
+    pub current_ledger: u32,
+    pub vested_amount: i128,
+    pub released_amount: i128,
+    pub releasable_amount: i128,
+    pub vested_bps: u32,
 }
 
 /// Vesting data for importing schedules (#702).

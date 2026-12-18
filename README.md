@@ -64,6 +64,11 @@ SOURCE=alice ADMIN=G... make deploy-testnet
 
 On success, `.contract-ids.json` contains the factory contract ID and installed pool WASM hash (gitignored).
 
+`apply_changes.sh` at the repo root is unrelated to this build/test/deploy flow:
+it's a one-off helper tied to issues #670–#673 that only prints which files to
+edit manually; it doesn't build or apply anything itself. Use the `make`
+targets above for building, testing, and deploying.
+
 ### Standalone vesting-wallet deployment
 
 `vesting-wallet` is not deployed by `scripts/deploy.sh` and its standalone

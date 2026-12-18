@@ -3116,6 +3116,17 @@ impl FarmingPool {
         let boost_allocation = get_user_boost(&env, &user).unwrap_or(0);
         let is_whitelisted = is_user_whitelisted(&env, &user);
 
+        // Amount `withdraw_credits` would currently pay out: the banked
+        // balance plus accrual since the last checkpoint on an active
+        // flexible stake. No active stake means nothing is withdrawable yet,
+        // even if the user holds historical banked credits (#778).
+        let pending_withdrawable_credits = get_user_stake(&env, &user)
+            .map(|stake| {
+                stake.credits_banked
+                    + compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+            })
+            .unwrap_or(0);
+
         Ok(UserSummary {
             staked_amount,
             locked_amount,
@@ -3123,6 +3134,7 @@ impl FarmingPool {
             boost_allocation,
             is_whitelisted,
             unlock_ledger,
+            pending_withdrawable_credits,
         })
     }
 
@@ -4476,7 +4488,7 @@ impl FarmingPool {
         Ok(())
     }
 
-    /// Return detailed breakdown of multiplier calculation for transparency (#676).
+    /// Return detailed breakdown of multiplier calculation for transparency (#676, #718).
     ///
     /// Provides a complete view of how a user's reward multiplier is calculated,
     /// including all intermediate values and the formula used. This allows users
@@ -4546,5 +4558,13 @@ impl FarmingPool {
             banked_credits,
             calculation_breakdown: breakdown,
         })
+    }
+
+    /// Alias with an explicit reward-oriented name for SDKs and explorers.
+    pub fn get_reward_multiplier_transparency(
+        env: Env,
+        user: Address,
+    ) -> Result<Transparency, PoolError> {
+        Self::get_multiplier_transparency(env, user)
     }
 }
