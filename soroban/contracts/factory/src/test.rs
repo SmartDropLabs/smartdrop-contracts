@@ -485,15 +485,21 @@ fn test_list_pools_returns_second_page() {
 
 #[test]
 fn test_list_pools_returns_partial_last_page() {
-    let t = setup_with_pool_records(25);
-    let page = t.client.list_pools(&20u32, &10u32);
+    let t = setup_with_pool_records(MAX_LIST_POOLS_LIMIT + 5);
+    let page = t.client.list_pools(&MAX_LIST_POOLS_LIMIT, &10u32);
 
     assert_eq!(page.records.len(), 5);
-    assert_eq!(page.next_start_id, 25);
-    assert_eq!(page.total, 25);
+    assert_eq!(page.next_start_id, MAX_LIST_POOLS_LIMIT + 5);
+    assert_eq!(page.total, MAX_LIST_POOLS_LIMIT + 5);
     assert!(!page.has_more);
-    assert_eq!(page.records.get(0).map(|record| record.0), Some(20));
-    assert_eq!(page.records.get(4).map(|record| record.0), Some(24));
+    assert_eq!(
+        page.records.get(0).map(|record| record.0),
+        Some(MAX_LIST_POOLS_LIMIT)
+    );
+    assert_eq!(
+        page.records.get(4).map(|record| record.0),
+        Some(MAX_LIST_POOLS_LIMIT + 4)
+    );
 }
 
 #[test]
@@ -520,14 +526,17 @@ fn test_list_pools_returns_empty_when_start_equals_count() {
 
 #[test]
 fn test_list_pools_caps_limit_at_twenty() {
-    let t = setup_with_pool_records(25);
+    let t = setup_with_pool_records(MAX_LIST_POOLS_LIMIT + 5);
     let page = t.client.list_pools(&0u32, &100u32);
 
-    assert_eq!(page.records.len(), 20);
-    assert_eq!(page.next_start_id, 20);
-    assert_eq!(page.total, 25);
+    assert_eq!(page.records.len(), MAX_LIST_POOLS_LIMIT);
+    assert_eq!(page.next_start_id, MAX_LIST_POOLS_LIMIT);
+    assert_eq!(page.total, MAX_LIST_POOLS_LIMIT + 5);
     assert!(page.has_more);
-    assert_eq!(page.records.get(19).map(|record| record.0), Some(19));
+    assert_eq!(
+        page.records.get(MAX_LIST_POOLS_LIMIT - 1).map(|record| record.0),
+        Some(MAX_LIST_POOLS_LIMIT - 1)
+    );
 }
 
 #[test]
@@ -1297,6 +1306,48 @@ fn test_create_pool_uses_deterministic_pool_addresses() {
     assert_eq!(id, 0);
     assert_eq!(expected_before, expected_again);
     assert_eq!(record.address, expected_before);
+}
+
+#[test]
+fn test_deterministic_pool_address_fixture_for_sdk() {
+    let t = setup();
+
+    // Known salt byte vectors documented in docs/POOL_ADDRESS_DERIVATION.md (#814).
+    let expected_salt_0 = [0u8; 32];
+    let mut expected_salt_1 = [0u8; 32];
+    expected_salt_1[31] = 1;
+    let mut expected_salt_258 = [0u8; 32];
+    expected_salt_258[30] = 0x01;
+    expected_salt_258[31] = 0x02;
+
+    assert_eq!(
+        pool_salt(&t.env, 0),
+        BytesN::from_array(&t.env, &expected_salt_0)
+    );
+    assert_eq!(
+        pool_salt(&t.env, 1),
+        BytesN::from_array(&t.env, &expected_salt_1)
+    );
+    assert_eq!(
+        pool_salt(&t.env, 258),
+        BytesN::from_array(&t.env, &expected_salt_258)
+    );
+
+    // Distinct assets derive identical addresses for the same (factory, pool_id) fixture.
+    let asset0 = test_asset(&t.env);
+    let asset1 = test_asset(&t.env);
+    let pred0 = expected_pool_address(&t.env, &t.factory_addr, 0);
+    let pred1 = expected_pool_address(&t.env, &t.factory_addr, 1);
+
+    let id0 = t
+        .client
+        .create_pool(&asset0, &4_320_000u128, &2u32, &50u64, &0i128);
+    let id1 = t
+        .client
+        .create_pool(&asset1, &4_320_000u128, &2u32, &50u64, &0i128);
+    assert_eq!(t.client.get_pool(&id0).address, pred0);
+    assert_eq!(t.client.get_pool(&id1).address, pred1);
+    assert_ne!(pred0, pred1);
 }
 
 #[test]

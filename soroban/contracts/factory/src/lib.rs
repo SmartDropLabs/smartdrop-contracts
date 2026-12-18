@@ -92,6 +92,18 @@ const MAX_POOL_DEPENDENCIES: u32 = 10;
 const MAX_RECOMMENDATION_SCAN: u32 = 20;
 const MAX_RECOMMENDATIONS: u32 = 10;
 
+/// Maximum number of pool records returned per paginated query (`list_pools`,
+/// `list_pools_sorted`, `get_pools_by_asset`, `refresh_pool_ttls`) (#808).
+pub const MAX_LIST_POOLS_LIMIT: u32 = 20;
+
+fn cap_pool_page_limit(limit: u32) -> u32 {
+    if limit == 0 {
+        MAX_LIST_POOLS_LIMIT
+    } else {
+        limit.min(MAX_LIST_POOLS_LIMIT)
+    }
+}
+
 /// Convert a "credits per day" figure into the deployed pool's native
 /// "credits per ledger" `credit_rate`.
 ///
@@ -1401,7 +1413,7 @@ impl Factory {
                 has_more: false,
             });
         }
-        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let capped_limit = cap_pool_page_limit(limit);
         let end = start_id.saturating_add(capped_limit).min(count);
         let mut records: Vec<(u32, PoolRecord)> = vec![&env];
 
@@ -1453,7 +1465,7 @@ impl Factory {
                 has_more: false,
             });
         }
-        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let capped_limit = cap_pool_page_limit(limit);
         let end = start_id.saturating_add(capped_limit).min(count);
         let mut records: Vec<(u32, PoolRecord)> = vec![&env];
 
@@ -1525,7 +1537,7 @@ impl Factory {
                 has_more: false,
             });
         }
-        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let capped_limit = cap_pool_page_limit(limit);
         let effective_scan = if scan_limit == 0 {
             MAX_POOL_SCAN_PER_CALL
         } else {
@@ -1759,7 +1771,7 @@ impl Factory {
             .instance()
             .get(&DataKey::PoolCount)
             .unwrap_or(0);
-        let capped_limit = limit.min(20);
+        let capped_limit = limit.min(MAX_LIST_POOLS_LIMIT);
         let end = start_id.saturating_add(capped_limit).min(count);
         let mut refreshed: Vec<u32> = Vec::new(&env);
         let mut missing = 0u32;
