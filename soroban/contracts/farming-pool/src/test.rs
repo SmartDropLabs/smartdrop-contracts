@@ -645,6 +645,70 @@ fn test_lock_assets_rejects_reentrant_withdraw_credits_call() {
     assert_eq!(client.get_user_position(&user).unwrap().amount, 1_000);
 }
 
+// ── Issue #779: TTL extension helper shared for all user maps ─────────────────
+
+/// Returns the current TTL of a persistent user-map entry, expressed as ledgers
+/// remaining from the current ledger sequence. Centralises the `get_ttl` call so
+/// that individual TTL tests do not each hard-code the storage API.
+fn user_map_ttl(env: &Env, contract_addr: &Address, key: &DataKey) -> u32 {
+    env.as_contract(contract_addr, || {
+        env.storage().persistent().get_ttl(key)
+    })
+}
+
+#[test]
+fn test_user_stake_ttl_extended_after_stake() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &1_000i128);
+
+    t.client.stake(&user, &1_000i128);
+
+    let ttl = user_map_ttl(&t.env, &t.client.address, &DataKey::UserStake(user));
+    assert_eq!(ttl, USER_TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_user_boost_ttl_extended() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &1_000i128);
+    t.client.stake(&user, &1_000i128);
+
+    t.client.set_boost(&user, &50u32);
+
+    let ttl = user_map_ttl(&t.env, &t.client.address, &DataKey::UserBoost(user));
+    assert_eq!(ttl, USER_TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_user_position_ttl_extended_after_lock() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &1_000i128);
+
+    t.client.lock_assets(&user, &1_000i128);
+
+    let ttl = user_map_ttl(&t.env, &t.client.address, &DataKey::UserPosition(user));
+    assert_eq!(ttl, USER_TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_banked_credits_ttl_extended() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &1_000i128);
+    t.client.stake(&user, &1_000i128);
+    advance_ledgers(&t.env, 10);
+    // emergency_withdraw is the path that writes the BankedCredits entry;
+    // it requires the pool to be paused first.
+    t.client.pause();
+    t.client.emergency_withdraw(&user);
+
+    let ttl = user_map_ttl(&t.env, &t.client.address, &DataKey::BankedCredits(user));
+    assert_eq!(ttl, USER_TTL_EXTEND_TO);
+}
+
 #[test]
 fn test_set_boost_distinguishes_zero_vs_over_100_allocation() {
     let t = setup();
