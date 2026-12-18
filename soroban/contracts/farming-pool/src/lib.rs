@@ -1294,14 +1294,31 @@ impl FarmingPool {
     /// Proposing the current admin cancels any pending handoff. A new proposal
     /// also overwrites an existing pending handoff.
     /// Emits `("pool", "adm_prop")` with `(current_admin, proposed_admin)`.
+    /// Overwriting or cancelling an existing handoff also emits
+    /// `("pool", "adm_cnl")` with `(current_admin, cancelled_admin)`.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), PoolError> {
         let current = get_admin(&env)?;
         current.require_auth();
         bump_instance(&env);
 
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
         if new_admin == current {
             env.storage().instance().remove(&DataKey::PendingAdmin);
+            if let Some(cancelled_admin) = pending {
+                env.events().publish(
+                    (symbol_short!("pool"), symbol_short!("adm_cnl")),
+                    (current.clone(), cancelled_admin),
+                );
+            }
         } else {
+            if let Some(cancelled_admin) = pending {
+                if cancelled_admin != new_admin {
+                    env.events().publish(
+                        (symbol_short!("pool"), symbol_short!("adm_cnl")),
+                        (current.clone(), cancelled_admin),
+                    );
+                }
+            }
             env.storage()
                 .instance()
                 .set(&DataKey::PendingAdmin, &new_admin);
@@ -1730,7 +1747,9 @@ impl FarmingPool {
 
     /// Return current accrued credits for a user's time-locked `Position`.
     ///
-    /// Alias for `calculate_credits` providing explicit system-specific naming.
+    /// Alias for `calculate_credits` with explicit naming for the `Position`
+    /// system. For flexible `UserStake` credits use `get_stake_credits`; for
+    /// credits combined across both systems use `get_credits`.
     pub fn get_position_credits(env: Env, user: Address) -> Result<i128, PoolError> {
         Self::calculate_credits(env, user)
     }
@@ -1823,6 +1842,12 @@ impl FarmingPool {
         })
     }
 
+    /// Return the current view of a user's active time-locked `Position`,
+    /// including credits accrued through the current ledger.
+    ///
+    /// This returns the position record, not a `UserStake`; use `get_stake`
+    /// for the flexible staking system. For a scalar position credit balance
+    /// use `get_position_credits`, or `get_credits` for both systems combined.
     pub fn get_user_position(env: Env, user: Address) -> Result<Option<Position>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -2904,7 +2929,10 @@ impl FarmingPool {
 
     /// Return current accrued credits specifically for a user's `UserStake` (boost/continuous staking system).
     ///
-    /// Includes both live accrual for the active stake and banked stake credits from previous withdrawals.
+    /// Includes live accrual for the active `UserStake` and its checkpointed
+    /// credits. For the time-locked `Position` system use
+    /// `get_position_credits`; for a detailed stake record use `get_stake`,
+    /// and for credits across both systems use `get_credits`.
     pub fn get_stake_credits(env: Env, user: Address) -> Result<i128, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -3002,8 +3030,8 @@ impl FarmingPool {
     /// This total covers only the flexible/boost staking system (`UserStake`).
     /// A user who also holds a locked `Position`, or who has credits carried
     /// over from a prior `emergency_withdraw`, has additional balances not
-    /// reflected here — use `get_credits` for the fully merged total across
-    /// all systems.
+    /// reflected here — use `get_user_position` / `get_position_credits` for
+    /// the position system or `get_credits` for the fully merged total.
     pub fn get_stake(env: Env, user: Address) -> Result<Option<UserStake>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);

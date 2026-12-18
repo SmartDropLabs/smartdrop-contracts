@@ -699,7 +699,10 @@ impl VestingWallet {
     pub fn releasable(env: Env) -> Result<i128, VestingError> {
         require_initialized(&env)?;
         bump_instance(&env);
-        Ok(compute_vested(&env)? - get_released(&env))
+        // Clamp like `get_vesting_overview.releasable_amount` (#834): after
+        // `emergency_withdraw` or `revoke` freezes vested below what was
+        // already released, an unclamped subtraction returns nonsense.
+        Ok(compute_vested(&env)?.saturating_sub(get_released(&env)).max(0))
     }
 
     /// Return whether the vesting schedule is revocable by admin.

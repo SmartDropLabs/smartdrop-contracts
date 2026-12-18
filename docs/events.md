@@ -150,6 +150,18 @@ Emitted by `emergency_withdraw` (user-authorized, requires the pool to be paused
 | `user` | `Address` | The user whose funds were returned. |
 | `total_returned` | `i128` | Combined amount returned across both the `Position` and `UserStake` records. |
 
+### `adm_prop`
+Emitted by `propose_admin` when an admin handoff is proposed.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("adm_prop"))`
+* **Payload Structure (tuple order):** `(current_admin: Address, proposed_admin: Address)`.
+
+### `adm_cnl`
+Emitted by `propose_admin` when an existing handoff is overwritten or cancelled by proposing the current admin. No cancellation event is emitted when there is no pending handoff.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("adm_cnl"))`
+* **Payload Structure (tuple order):** `(current_admin: Address, cancelled_admin: Address)`.
+
 ### `adm_xfr`
 Emitted by `transfer_admin` when the pool admin is rotated.
 
