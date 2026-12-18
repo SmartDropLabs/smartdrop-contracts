@@ -216,6 +216,48 @@ Emitted after a successful vesting-date update or acceleration, respectively. Bo
 resulting `VestingSchedule` as the payload. The corresponding change is also recorded in schedule
 history as `updated` or `accel`.
 
+## TypeScript example
+
+Reading the schedule and submitting a `release` call with
+[`@stellar/stellar-sdk`](https://www.npmjs.com/package/@stellar/stellar-sdk):
+
+```ts
+import { Contract, rpc, TransactionBuilder, BASE_FEE, Networks } from "@stellar/stellar-sdk";
+
+const server = new rpc.Server("https://soroban-testnet.stellar.org");
+const contract = new Contract(VESTING_WALLET_CONTRACT_ID);
+
+// Read-only: get_vesting_overview() via simulation, no signature required.
+const overviewTx = new TransactionBuilder(await server.getAccount(callerPublicKey), {
+  fee: BASE_FEE,
+  networkPassphrase: Networks.TESTNET,
+})
+  .addOperation(contract.call("get_vesting_overview"))
+  .setTimeout(30)
+  .build();
+
+const simulated = await server.simulateTransaction(overviewTx);
+// simulated.result?.retval decodes to VestingOverview (see the table above).
+
+// Write: release() still requires the beneficiary's signature.
+const releaseTx = new TransactionBuilder(await server.getAccount(beneficiaryPublicKey), {
+  fee: BASE_FEE,
+  networkPassphrase: Networks.TESTNET,
+})
+  .addOperation(contract.call("release"))
+  .setTimeout(30)
+  .build();
+
+const prepared = await server.prepareTransaction(releaseTx);
+prepared.sign(beneficiaryKeypair);
+const sent = await server.sendTransaction(prepared);
+```
+
+Replace `VESTING_WALLET_CONTRACT_ID` with the deployed contract address from
+`.contract-ids.json` (or the factory's `get_pool`/schedule lookup), and decode
+`simulated.result.retval` with `scValToNative` for a plain JS object matching
+the `VestingOverview` fields above.
+
 ## Errors
 
 `VestingError`: `AlreadyInitialized` (1), `NotInitialized` (2), `NotRevocable` (3),
