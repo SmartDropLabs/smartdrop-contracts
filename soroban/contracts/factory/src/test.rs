@@ -2036,6 +2036,48 @@ fn test_get_pools_by_admin_returns_created_pools() {
 }
 
 #[test]
+fn test_get_pools_by_admin_paged_with_sparse_distribution() {
+    let t = setup();
+    let other_admin = Address::generate(&t.env);
+    let mut expected_primary = vec![&t.env];
+
+    // Create 23 pools for t.admin interleaved sparsely with pools created by other_admin (#813).
+    for i in 0..35u32 {
+        let asset = test_asset(&t.env);
+        if i % 3 == 1 {
+            t.client.transfer_admin(&other_admin);
+            t.client
+                .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+            t.client.transfer_admin(&t.admin);
+        } else {
+            let pid = t
+                .client
+                .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+            expected_primary.push_back(pid);
+        }
+    }
+
+    assert_eq!(expected_primary.len(), 23);
+    assert_eq!(t.client.get_admin_pool_count(&t.admin), 23);
+
+    // First page (capped at 20 when requesting >20), second page returns remaining 3, beyond end empty.
+    let page1 = t.client.get_pools_by_admin_paged(&t.admin, &0u32, &50u32);
+    assert_eq!(page1.len(), 20);
+    for idx in 0..20u32 {
+        assert_eq!(page1.get(idx).unwrap(), expected_primary.get(idx).unwrap());
+    }
+
+    let page2 = t.client.get_pools_by_admin_paged(&t.admin, &20u32, &20u32);
+    assert_eq!(page2.len(), 3);
+    for idx in 0..3u32 {
+        assert_eq!(page2.get(idx).unwrap(), expected_primary.get(20 + idx).unwrap());
+    }
+
+    let empty = t.client.get_pools_by_admin_paged(&t.admin, &23u32, &10u32);
+    assert_eq!(empty.len(), 0);
+}
+
+#[test]
 fn test_get_admin_pool_count_tracks_pools_created_by_admin() {
     let t = setup();
     assert_eq!(t.client.get_admin_pool_count(&t.admin), 0);

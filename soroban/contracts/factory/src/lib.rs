@@ -1655,6 +1655,30 @@ impl Factory {
             .unwrap_or_else(|| vec![&env]))
     }
 
+    /// Return a paginated slice of pool IDs created by `admin` (#813).
+    ///
+    /// Preserves creation order. `limit == 0` defaults to `20`, and values above
+    /// `20` are capped at `20` to keep storage reads bounded for large registries.
+    pub fn get_pools_by_admin_paged(
+        env: Env,
+        admin: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<u32>, FactoryError> {
+        let all = Self::get_pools_by_admin(env.clone(), admin)?;
+        let total = all.len();
+        if offset >= total {
+            return Ok(vec![&env]);
+        }
+        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let end = offset.saturating_add(capped_limit).min(total);
+        let mut page = vec![&env];
+        for i in offset..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        Ok(page)
+    }
+
     /// Return the number of pools created by `admin` (#236).
     ///
     /// Equivalent to `get_pools_by_admin(admin).len()`, exposed directly so
@@ -2568,8 +2592,13 @@ impl Factory {
     }
 
     /// Create multiple pools atomically using the same validation and setup as
-    /// `create_pool`. If any item is invalid, the transaction rolls back every
-    /// pool created earlier in this batch.
+    /// `create_pool` (#815).
+    ///
+    /// **All-or-nothing atomicity (no partial success):** pre-batch checks
+    /// (`EmptyBatch`, `BatchTooLarge`) and per-item `validate_metadata` run
+    /// with Soroban transaction atomicity. If any pool parameter or deployment
+    /// in `pools` fails, the entire transaction reverts and rolls back every pool
+    /// deployed earlier in the same batch; partial batches are never persisted.
     pub fn create_pools_batch(env: Env, pools: Vec<PoolParams>) -> Result<Vec<u32>, FactoryError> {
         require_initialized(&env)?;
         let admin = load_admin(&env)?;

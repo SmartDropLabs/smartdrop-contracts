@@ -99,3 +99,10 @@ The `Factory` contract manages pool deployments and provides query functions to 
 - **Deterministic Resource Consumption**: Bounding the scan window per call prevents transactions from exceeding Soroban's CPU instruction (100M) and persistent storage read entry footprint budgets.
 - **Pagination**: Callers can iterate by passing `next_start_id` as `start_id` until `next_start_id == total`.
 - **Off-Chain Indexer Best Practice**: For high-volume production frontends querying across thousands of registered pools, frontends should subscribe to and index `(symbol_short!("factory"), symbol_short!("pool_crtd"))` events rather than scanning on-chain.
+
+### Locked Position Enumeration Order (`get_all_positions`)
+
+`get_all_positions(start, limit)` iterates `DataKey::LockedUsers` in **first-lock insertion order** (#816):
+- A user's address is appended when their first locked `Position` is created.
+- Topping up an existing locked position keeps its original slot unchanged.
+- Unlocking / exiting a position removes that user while preserving the relative order of all remaining locked entries (no swap-remove reordering), so callers paging from `start = 0` get deterministic ordering across active lockers.
