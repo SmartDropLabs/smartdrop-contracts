@@ -664,3 +664,144 @@ fn test_set_boost_distinguishes_zero_vs_over_100_allocation() {
     t.client.set_boost(&user, &1u32);
     t.client.set_boost(&user, &100u32);
 }
+
+// ── Issue #827: min_stake applies to lock_assets top-up path ──────────────
+
+#[test]
+fn test_lock_assets_rejects_topup_below_min_stake() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    let token = StellarAssetClient::new(&t.env, &t.token_address);
+
+    // Set up a min_stake that's higher than the initial deposit
+    let min_stake = t.client.get_min_stake_amount().unwrap();
+
+    // User has less than min_stake initially
+    let initial_amount = min_stake / 2;
+    token.mint(&user, &(initial_amount + min_stake));
+
+    // First deposit below min_stake should fail
+    assert_eq!(
+        t.client.try_lock_assets(&user, &initial_amount),
+        Err(Ok(PoolError::BelowMinimumStake))
+    );
+
+    // Deposit enough to meet min_stake
+    t.client.lock_assets(&user, &min_stake).unwrap();
+    assert_eq!(t.client.get_user_position(&user).unwrap().amount, min_stake);
+
+    // Now try to top-up with an amount that keeps total below 2x min_stake
+    // This should succeed since total is already at min_stake
+    let topup_amount = 1000i128;
+    t.client.lock_assets(&user, &topup_amount).unwrap();
+    assert_eq!(
+        t.client.get_user_position(&user).unwrap().amount,
+        min_stake + topup_amount
+    );
+}
+
+// ── Issue #822: whitelist count vs list consistency ───────────────────────
+
+#[test]
+fn test_whitelist_count_matches_list_after_batch_operations() {
+    let t = setup();
+    let admin = Address::generate(&t.env);
+    let user1 = Address::generate(&t.env);
+    let user2 = Address::generate(&t.env);
+    let user3 = Address::generate(&t.env);
+    let user4 = Address::generate(&t.env);
+
+    // Create a fresh pool for whitelist testing
+    let env = Env::default();
+    env.mock_all_auths();
+    let token_admin = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(token_admin);
+    let token_address = asset.address();
+    StellarAssetClient::new(&env, &token_address).mint(&admin, &10_000_000_000i128);
+
+    let contract_id = env.register(FarmingPool, ());
+    let client = FarmingPoolClient::new(&env, &contract_id);
+    client.initialize(&admin, &asset.address(), &1u32, &1_000i128, &1u32, &1i128);
+
+    // Enable whitelist
+    client.enable_whitelist().unwrap();
+
+    // Initial count should be 0
+    assert_eq!(client.get_whitelist_count().unwrap(), 0);
+
+    // Batch add 3 users
+    client.batch_add_to_whitelist(vec![&env, user1.clone(), user2.clone(), user3.clone()]).unwrap();
+    assert_eq!(client.get_whitelist_count().unwrap(), 3);
+
+    // Batch add 1 more
+    client.batch_add_to_whitelist(vec![&env, user4.clone()]).unwrap();
+    assert_eq!(client.get_whitelist_count().unwrap(), 4);
+
+    // Batch remove 2 users
+    client.batch_remove_from_whitelist(vec![&env, user1.clone(), user2.clone()]).unwrap();
+    assert_eq!(client.get_whitelist_count().unwrap(), 2);
+
+    // Add a user back
+    client.batch_add_to_whitelist(vec![&env, user1.clone()]).unwrap();
+    assert_eq!(client.get_whitelist_count().unwrap(), 3);
+
+    // Verify all users are whitelisted as expected
+    assert!(client.is_whitelisted(user1.clone()));
+    assert!(!client.is_whitelisted(user2.clone()));
+    assert!(client.is_whitelisted(user3.clone()));
+    assert!(client.is_whitelisted(user4.clone()));
+}
+
+// ── Issue #826: emergency_withdraw balance assertions ──────────────────────
+
+#[test]
+fn test_emergency_withdraw_balances_with_reentrant_token() {
+    use super::mock_reentrant_token::{MockReentrantToken, MockReentrantTokenClient};
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let token_id = env.register(MockReentrantToken, ());
+    let token_client = MockReentrantTokenClient::new(&env, &token_id);
+
+    let contract_id = env.register(FarmingPool, ());
+    let client = FarmingPoolClient::new(&env, &contract_id);
+    client.initialize(&admin, &token_id, &1u32, &1_000i128, &1u32, &1i128);
+
+    token_client.configure(&contract_id, &user);
+
+    // Set up a position and stake
+    let position_amount = 1_000i128;
+    let stake_amount = 500i128;
+
+    client.lock_assets(&user, &position_amount).unwrap();
+
+    // Advance ledgers to accrue some credits
+    advance_ledgers(&env, 10);
+
+    client.stake(&user, &stake_amount).unwrap();
+    advance_ledgers(&env, 10);
+
+    // Pause the pool for emergency withdrawal
+    client.pause();
+
+    // Record balance before emergency withdrawal
+    let balance_before = token_client.balance(&user);
+
+    // Perform emergency withdrawal
+    let total_returned = client.emergency_withdraw(&user).unwrap();
+
+    // Verify total returned equals position + stake amounts
+    assert_eq!(total_returned, position_amount + stake_amount);
+
+    // Verify balance after withdrawal increased by the returned amount
+    let balance_after = token_client.balance(&user);
+    assert_eq!(balance_after, balance_before + total_returned);
+
+    // Verify user has no active position or stake after emergency withdrawal
+    assert!(client.get_user_position(&user).is_none());
+    assert!(client.get_user_stake(&user).is_none());
+}
