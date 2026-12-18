@@ -456,6 +456,61 @@ fn test_set_global_multiplier_emits_audit_event() {
     assert!(matched, "mult_set audit event was not published");
 }
 
+#[test]
+fn test_set_global_multiplier_preserves_banked_credits() {
+    let t = setup();
+    let user = boosted_staker(&t);
+    let token = StellarAssetClient::new(&t.env, &t.token_address);
+    token.mint(&user, &STAKE_AMOUNT);
+    t.client.lock_assets(&user, &STAKE_AMOUNT);
+    advance_ledgers(&t.env, 10);
+    t.client.pause();
+    t.client.emergency_withdraw(&user);
+
+    let banked_before = t.client.get_banked_credits_split(&user).unwrap();
+    let total_banked_before = t.client.total_banked_credits().unwrap();
+    assert!(banked_before.position_credits > 0);
+    assert!(banked_before.stake_credits > 0);
+
+    t.client.set_global_multiplier(&3u32);
+
+    let banked_after = t.client.get_banked_credits_split(&user).unwrap();
+    assert_eq!(banked_after.position_credits, banked_before.position_credits);
+    assert_eq!(banked_after.stake_credits, banked_before.stake_credits);
+    assert_eq!(t.client.total_banked_credits().unwrap(), total_banked_before);
+}
+
+#[test]
+fn test_propose_admin_emits_cancellation_event_on_overwrite_and_cancel() {
+    use soroban_sdk::{testutils::Events, IntoVal};
+
+    let t = setup();
+    let admin = get_admin(&t.env).unwrap();
+    let first_proposal = Address::generate(&t.env);
+    let second_proposal = Address::generate(&t.env);
+
+    t.client.propose_admin(&first_proposal);
+    t.client.propose_admin(&second_proposal);
+    t.client.propose_admin(&admin);
+
+    let events = t.env.events().all();
+    let has_cancellation = |cancelled_admin: &Address| {
+        events.iter().any(|(_, topics, data)| {
+            let expected_topics = soroban_sdk::vec![
+                &t.env,
+                symbol_short!("pool").into_val(&t.env),
+                symbol_short!("adm_cnl").into_val(&t.env),
+            ];
+            let expected_data: soroban_sdk::Val =
+                (admin.clone(), cancelled_admin.clone()).into_val(&t.env);
+            topics == expected_topics && data == expected_data
+        })
+    };
+
+    assert!(has_cancellation(&first_proposal), "overwritten admin was not indexed");
+    assert!(has_cancellation(&second_proposal), "cancelled admin was not indexed");
+}
+
 // ── Issue #706: get_multiplier_history ────────────────────────────────────────
 
 #[test]
