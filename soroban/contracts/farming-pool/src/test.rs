@@ -507,3 +507,24 @@ fn test_get_multiplier_history_records_and_paginates_changes() {
     assert_eq!(page.events.get(0).unwrap().old_multiplier, 3);
     assert_eq!(page.events.get(0).unwrap().new_multiplier, 5);
 }
+
+// ── get_stakers pagination overflow safety (#771) ─────────────────────────────
+
+#[test]
+fn test_get_stakers_near_u32_max_does_not_overflow() {
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &STAKE_AMOUNT);
+    t.client.stake(&user, &STAKE_AMOUNT);
+
+    // `start` beyond the list's length: index < all.len() is immediately
+    // false, so the loop body (and its increments) never runs.
+    let out_of_range = t.client.get_stakers(&(u32::MAX - 1), &u32::MAX);
+    assert_eq!(out_of_range.len(), 0);
+
+    // `limit` at u32::MAX with only one staker: loop stops at the list's
+    // length, never reaching count's upper bound.
+    let page = t.client.get_stakers(&0u32, &u32::MAX);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page.get(0).unwrap(), user);
+}

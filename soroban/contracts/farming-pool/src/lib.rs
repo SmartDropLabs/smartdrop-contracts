@@ -3284,8 +3284,14 @@ impl FarmingPool {
         let mut count = 0u32;
         while index < all.len() && count < limit {
             page.push_back(all.get(index).unwrap());
-            index += 1;
-            count += 1;
+            index = match index.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+            count = match count.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
         }
 
         Ok(page)
@@ -3389,8 +3395,14 @@ impl FarmingPool {
 
     /// Return a paginated list of whitelist history events.
     ///
-    /// `offset`: zero-based index of the first event to return.
-    /// `limit`: maximum number of events to return per call.
+    /// `offset`: zero-based index, in insertion order, of the first event to
+    /// return; events older than the cursor are skipped.
+    /// `limit`: maximum number of events to return in this call; fewer are
+    /// returned once the end of the history is reached.
+    ///
+    /// Returns a `WhitelistHistoryPage` containing the requested page and the
+    /// total number of recorded events. Call repeatedly with increasing
+    /// `offset` until `offset >= total` to retrieve the full history.
     pub fn get_whitelist_history(
         env: Env,
         offset: u32,
