@@ -603,3 +603,44 @@ fn test_emergency_withdraw_succeeds_across_staking_and_withdrawals_pause_matrix(
         assert_eq!(returned, 500, "emergency_withdraw must still pay out");
     }
 }
+
+// ── Issue #773: extend reentrancy coverage to withdraw_credits ─────────────
+
+#[test]
+fn test_lock_assets_rejects_reentrant_withdraw_credits_call() {
+    use super::mock_reentrant_token::{MockReentrantToken, MockReentrantTokenClient};
+    use soroban_sdk::{IntoVal, Symbol};
+
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    let token_id = env.register(MockReentrantToken, ());
+    let token_client = MockReentrantTokenClient::new(&env, &token_id);
+
+    let contract_id = env.register(FarmingPool, ());
+    let client = FarmingPoolClient::new(&env, &contract_id);
+    client.initialize(&admin, &token_id, &1u32, &1_000i128, &1u32, &1i128);
+
+    token_client.configure(&contract_id, &user);
+    // Existing reentrancy coverage (#69) only exercises the default
+    // reentrant target, get_user_position. Point it at withdraw_credits
+    // instead — a state-mutating entry point of its own — so the same
+    // mid-transfer attack is proven to be rejected there too.
+    token_client.configure_reentrant_call(
+        &Symbol::new(&env, "withdraw_credits"),
+        &soroban_sdk::vec![&env, user.clone().into_val(&env)],
+    );
+
+    client.lock_assets(&user, &1_000i128);
+
+    assert!(
+        token_client.reentry_was_rejected(),
+        "reentrant withdraw_credits call during lock_assets should be rejected"
+    );
+    // The rejection doesn't abort the outer call: the position is still
+    // recorded correctly.
+    assert_eq!(client.get_user_position(&user).unwrap().amount, 1_000);
+}
