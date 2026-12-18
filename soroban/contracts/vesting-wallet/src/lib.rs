@@ -9,7 +9,7 @@ use types::DataKey;
 pub use types::{
     AdminTransferred, OptimizationSuggestion, ScheduleBackup, ScheduleComparison,
     ScheduleHistoryEntry, ScheduleHistoryPage, SharedScheduleTemplate, SharingPermissions,
-    Suggestions, VestingData, VestingError, VestingOverview, VestingSchedule,
+    ScheduleTransparency, Suggestions, VestingData, VestingError, VestingOverview, VestingSchedule,
     SCHEDULE_BACKUP_VERSION,
 };
 
@@ -1791,4 +1791,28 @@ impl VestingWallet {
             is_optimal,
         })
     }
+    /// Return optimization suggestions for the wallet's live schedule (#717).
+    pub fn get_schedule_optimization(env: Env, beneficiary: Address) -> Result<Suggestions, VestingError> {
+        require_initialized(&env)?;
+        if beneficiary != get_beneficiary(&env) { return Err(VestingError::InvalidInput); }
+        let schedule = Self::get_vesting_schedule(env.clone())?;
+        Self::get_optimization_suggestions(env, schedule)
+    }
+
+    /// Return a complete, read-only snapshot of the schedule and its progress (#720).
+    pub fn get_schedule_transparency(env: Env, beneficiary: Address) -> Result<ScheduleTransparency, VestingError> {
+        require_initialized(&env)?;
+        if beneficiary != get_beneficiary(&env) { return Err(VestingError::InvalidInput); }
+        bump_instance(&env);
+        let schedule = VestingSchedule {
+            beneficiary: get_beneficiary(&env), token: get_token(&env), total_amount: get_total_amount(&env),
+            start_ledger: get_start_ledger(&env), cliff_ledger: get_cliff_ledger(&env), end_ledger: get_end_ledger(&env),
+            revocable: is_revocable(&env),
+        };
+        let vested_amount = compute_vested(&env)?;
+        let released_amount = get_released(&env);
+        let vested_bps = if schedule.total_amount == 0 { 0 } else { (vested_amount.saturating_mul(10_000) / schedule.total_amount) as u32 };
+        Ok(ScheduleTransparency { schedule, current_ledger: env.ledger().sequence(), vested_amount, released_amount, releasable_amount: vested_amount.saturating_sub(released_amount), vested_bps })
+    }
+
 }

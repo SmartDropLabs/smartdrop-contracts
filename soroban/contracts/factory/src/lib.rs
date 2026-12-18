@@ -7,12 +7,12 @@ use soroban_sdk::{
     Symbol, Val, Vec,
 };
 use types::{
-    ConfigSuggestion, DataKey, ListPoolsResponse, OptimizationKind, PoolComparison,
+    ConfigSuggestion, ConfigTransparency, DataKey, ListPoolsResponse, OptimizationKind, PoolComparison,
     PoolConfigChangeEntry, PoolConfigHistoryPage, PoolRecord, PoolSort, PoolStatus,
     RefreshPoolTtlsResponse, Snapshot,
 };
 
-pub use types::{ConfigComparison, ConfigSuggestions};
+pub use types::{ConfigComparison, ConfigSuggestions, ConfigTransparency};
 
 pub use types::DefaultPoolConfig;
 pub use types::DependencyGraph;
@@ -1221,6 +1221,16 @@ impl Factory {
             risk_score: compute_pool_risk_score(&env, pool_id, &record)?,
             suggestions: config_suggestions(&env, pool_id, &record)?,
         })
+    }
+
+    /// Return the complete registered configuration and its risk guidance (#719).
+    /// This is a read-only, permissionless query for dashboards and auditors.
+    pub fn get_config_transparency(env: Env, pool_id: u32) -> Result<ConfigTransparency, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        let record = env.storage().persistent().get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id)).ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+        Ok(ConfigTransparency { pool_id, risk_score: compute_pool_risk_score(&env, pool_id, &record)?, suggestions: config_suggestions(&env, pool_id, &record)?, record })
     }
 
     /// Set the pool IDs that `pool_id` depends on (#668). Admin-only.
