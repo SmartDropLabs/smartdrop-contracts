@@ -68,6 +68,23 @@ A `UserStake` stores a snapshot of the global multiplier and credit rate (`multi
 
 When unexpected market conditions, contract upgrades, or security events require pausing a pool (`pause()`), normal deposits and withdrawals (`lock_assets`, `unlock_assets`, `stake`, `unstake`) are halted to protect contract invariants.
 
+### Granular pause matrix
+
+`pause()` sets the full-pool, staking, and withdrawal pause flags. The granular
+methods `pause_staking()` and `pause_withdrawals()` set only their respective
+flags, so they can be used independently.
+
+| Operation | Full pool pause | Staking-only pause | Withdrawals-only pause |
+| :--- | :--- | :--- | :--- |
+| `lock_assets`, `stake`, `set_boost` | Blocked | Blocked | Allowed |
+| `unlock_assets`, `unstake`, `withdraw_credits` | Blocked | Allowed | Blocked |
+| `emergency_withdraw` | Allowed | Requires full pool pause | Requires full pool pause |
+
+`withdraw_credits` is a withdrawal operation: pausing staking alone does not
+block it, while `pause_withdrawals()` and `pause()` do. `emergency_withdraw`
+requires the full-pool flag set by `pause()`; either granular pause alone is
+not sufficient.
+
 - **Trigger Conditions**: `emergency_withdraw(user)` can only be executed while the pool is paused (`pool_is_paused`).
 - **User Self-Withdrawal**: Users can call `emergency_withdraw(user)` directly while the pool is paused, requiring caller authorization (`user.require_auth()`).
 - **Atomic Exit**: All locked tokens in `Position` and staked tokens in `UserStake` are transferred back to the user in a single atomic transaction.
