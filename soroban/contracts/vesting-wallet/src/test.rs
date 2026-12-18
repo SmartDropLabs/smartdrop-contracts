@@ -506,6 +506,24 @@ fn test_emergency_withdraw_returns_raw_balance_to_admin() {
     assert_eq!(t.token.balance(&t.contract_id), 0);
 }
 
+#[test]
+fn test_emergency_withdraw_after_partial_release_balances() {
+    // (#835) Beneficiary already claimed 500 of 1000 before the rescue; the
+    // remaining raw balance (500) goes to admin, and `releasable` must clamp
+    // to 0 rather than go negative now that vested is frozen below released.
+    let t = setup(0, 200, 1_000);
+    advance_ledgers(&t.env, 100); // 500 vested
+    t.client.release(); // beneficiary now holds 500, released_amount = 500
+
+    let returned = t.client.emergency_withdraw();
+
+    assert_eq!(returned, 500);
+    assert_eq!(t.token.balance(&t.admin), 500);
+    assert_eq!(t.token.balance(&t.beneficiary), 500);
+    assert_eq!(t.token.balance(&t.contract_id), 0);
+    assert_eq!(t.client.releasable(), 0);
+}
+
 // ── vested_amount / releasable tests ─────────────────────────────────────────
 
 #[test]
@@ -903,6 +921,22 @@ fn test_revoke_after_partial_release_only_returns_unvested() {
     assert_eq!(t.token.balance(&t.beneficiary), 500);
 
     // releasable = vested_frozen(500) - released(500) = 0
+    assert_eq!(t.client.releasable(), 0);
+}
+
+#[test]
+fn test_release_after_revoke_returns_frozen_amount_not_rejected() {
+    // (#833) `release()` has no revoked-state guard of its own: it must still
+    // succeed after revoke, paying out exactly the frozen vested amount still
+    // owed, not error and not pay out more than the frozen cap.
+    let t = setup_revocable(0, 200, 1_000);
+    advance_ledgers(&t.env, 100); // 500 vested
+    t.client.revoke(); // vested frozen at 500; admin gets the other 500 now
+
+    let released = t.client.release();
+
+    assert_eq!(released, 500);
+    assert_eq!(t.token.balance(&t.beneficiary), 500);
     assert_eq!(t.client.releasable(), 0);
 }
 
