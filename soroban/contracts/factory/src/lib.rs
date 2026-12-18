@@ -1193,6 +1193,23 @@ impl Factory {
         })
     }
 
+    /// Return the complete, factory-recorded configuration for one pool.
+    /// This is the single-pool counterpart to `compare_configs` and avoids
+    /// clients reconstructing configuration from several contract calls.
+    pub fn get_pool_config_transparency(
+        env: Env,
+        pool_id: u32,
+    ) -> Result<PoolComparison, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        let record = env.storage().persistent().get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id)).ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+        build_pool_comparison(&env, pool_id).map(|mut comparison| {
+            comparison.address = record.address;
+            comparison
+        })
+    }
+
     /// Suggest configuration changes that would lower a pool's risk score.
     ///
     /// Each suggestion corresponds to one signal in `get_pool_risk` and gives
