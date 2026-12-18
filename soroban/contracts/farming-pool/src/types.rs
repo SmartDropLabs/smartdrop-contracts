@@ -265,9 +265,9 @@ pub struct PoolInfo {
     pub total_banked_credits: i128,
     /// Credits distributed to all users since initialization, in stroops.
     pub total_distributed_credits: i128,
-    /// Current global credit rate.
+    /// Current global credit rate. Capped at `MAX_CREDIT_RATE` (10^8).
     pub credit_rate: i128,
-    /// Current global reward multiplier.
+    /// Current global reward multiplier. Capped at `MAX_GLOBAL_MULTIPLIER` (1_000).
     pub global_multiplier: u32,
     /// Minimum lock period in ledgers.
     pub min_lock_period: u32,
