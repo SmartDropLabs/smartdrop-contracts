@@ -72,6 +72,18 @@ Emitted by `refresh_pool_ttls` after extending pool-record TTLs, so off-chain mo
 | `start_id` | `u32` | First pool ID in the refreshed range (inclusive). |
 | `end` | `u32` | One past the last pool ID in the refreshed range (exclusive). |
 
+### `pause_cr`
+Emitted by `pause_pool_creation` when the factory admin suspends `create_pool`.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("factory"), symbol_short!("pause_cr"))`
+* **Payload:** `admin: Address` — bare value, not a tuple. The admin that paused pool creation.
+
+### `unps_cr`
+Emitted by `unpause_pool_creation` when the factory admin resumes `create_pool`.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("factory"), symbol_short!("unps_cr"))`
+* **Payload:** `admin: Address` — bare value, not a tuple. The admin that resumed pool creation.
+
 ---
 
 ## 2. FarmingPool Contract (`soroban/contracts/farming-pool`)
