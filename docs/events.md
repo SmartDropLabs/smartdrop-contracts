@@ -312,8 +312,9 @@ Emitted by `revoke` (admin-only, requires `revocable = true` and not already rev
 | Field | Rust Type | Description |
 | :--- | :--- | :--- |
 | `admin` | `Address` | The admin address that executed the revocation. |
+| `beneficiary` | `Address` | The schedule's beneficiary at revocation time. |
 | `vested` | `i128` | The total amount vested (and still claimable by the beneficiary) as of the revocation ledger. |
-| `unvested` | `i128` | The unvested remainder returned to admin immediately. |
+| `unvested` | `i128` | The unvested remainder returned to the original funder. |
 
 ### `adm_xfr`
 Emitted by `transfer_admin` when the vesting wallet admin is rotated.
