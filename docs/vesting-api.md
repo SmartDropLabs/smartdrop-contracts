@@ -216,7 +216,11 @@ Emitted by `transfer_admin`.
 Emitted when the administrator transfers beneficiary rights.
 
 * **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("ben_xfr"))`
-* **Payload:** `(old_beneficiary: Address, new_beneficiary: Address)`
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `old_beneficiary` | `Address` | Beneficiary before the transfer. |
+| `new_beneficiary` | `Address` | Beneficiary after the transfer. |
 
 ### `sched_upd` and `vest_acc`
 
