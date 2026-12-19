@@ -1966,6 +1966,10 @@ impl Factory {
     /// (the default hash for future `create_pool` calls) unchanged.
     ///
     /// Pool records keep a snapshot of the WASM hash they were deployed with.
+    /// The factory-level `pool_wasm_hash` getter is the default hash used for
+    /// future `create_pool` calls; it is not rewritten by this operation.
+    /// Clients reading an upgraded pool must use `get_pool(pool_id).wasm_hash`
+    /// (or the `pool_upg` event) to obtain that pool's current hash.
     /// When upgrading via this function:
     /// 1. The factory verifies caller is factory admin and that the target pool's admin matches.
     /// 2. Invokes the pool's `upgrade(new_wasm_hash)` entry point.
@@ -2476,6 +2480,11 @@ impl Factory {
     /// `daily_rate` is converted to the pool's native per-ledger
     /// `credit_rate` via `daily_rate_to_credit_rate` — see that function's
     /// docs for the conversion and its failure modes.
+    ///
+    /// `min_stake_amount` values at or below zero are resolved to the factory's
+    /// `MIN_STAKE_AMOUNT` default (1_000_000 smallest asset units) before the
+    /// pool is initialized. Positive values are stored as supplied, subject to
+    /// the configured minimum and maximum bounds.
     ///
     /// Returns `NotInitialized` if the factory has not been initialized.
     /// On success the return value is the new pool's ID as a `u32` — the same

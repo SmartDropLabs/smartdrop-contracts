@@ -43,3 +43,15 @@ operations or submit them as separate transactions.
 `Factory::create_pools_batch` provides strict **all-or-nothing** semantics (#815):
 - Empty (`EmptyBatch`) and oversized (`BatchTooLarge`, `> MAX_BATCH_SIZE`) inputs fail before any deployment occurs.
 - Every entry in `pools` runs full validation and deployment inside a single Soroban invocation, so any invalid entry or deployment failure rolls back all earlier pools created in the same call with zero partial state persisted.
+
+## Factory read semantics
+
+- `create_pool` treats a non-positive `min_stake_amount` as the default
+  `1_000_000` smallest asset units; positive values are retained after bounds
+  validation.
+- `pool_count` returns `0` after `initialize` and before the first pool is
+  created. It returns `NotInitialized` for an uninitialized factory, so a zero
+  count is not ambiguous.
+- `pool_wasm_hash` is the implementation hash for future pool deployments.
+  `upgrade_pool` changes only the selected pool's stored snapshot; read the
+  upgraded value from `get_pool(pool_id).wasm_hash` or the `pool_upg` event.
