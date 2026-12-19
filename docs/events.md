@@ -126,6 +126,18 @@ Emitted by `unlock_assets` when a user withdraws assets from the pool.
 | `credits_earned` | `i128` | The credits accrued and checkpointed during this unlock call (i.e. the delta since the previous checkpoint). |
 | `total_credits` | `i128` | The user's checkpointed total credit balance at the time of withdrawal. |
 
+### `chkpt`
+Emitted by the internal credit checkpoint when accrued credits are banked — from `stake`, `unstake`, `lock_assets`, `unlock_assets`, `withdraw_credits`, `emergency_withdraw`, `set_boost`, and `migrate_multiplier`. Only emitted when the accrued delta is greater than 0.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("chkpt"))`
+* **Payload Structure (tuple order):**
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `user` | `Address` | The user whose stake or position was checkpointed. |
+| `accrued` | `i128` | Credits accrued since the previous checkpoint and banked by this call. |
+| `total` | `i128` | The user's banked credit total after this checkpoint (`UserStake.credits_banked` or `Position.total_credits`). |
+
 ### `paused`
 Emitted by `pause`.
 
