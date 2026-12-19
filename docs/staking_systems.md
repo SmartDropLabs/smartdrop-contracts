@@ -139,6 +139,40 @@ The flexible `UserStake` system deliberately does **not** enforce a lock period 
 
 The `Factory` contract manages pool deployments and provides query functions to locate pools by staking asset:
 
+```
+                     +------------------------------------+
+                     |              Factory               |
+                     |------------------------------------|
+                     | create_pool(...)  -> pool_id       |
+                     | create_pools_batch(...)            |
+                     | stores PoolRecord per pool         |
+                     | emits (factory, pool_crtd)         |
+                     +-----------------+------------------+
+                                       |
+                                       |  deploys pool WASM
+                                       |  and calls initialize()
+                                       |  (one pool per create_pool)
+                 +---------------------+---------------------+
+                 |                     |                     |
+                 v                     v                     v
+          +--------------+      +--------------+      +--------------+
+          |  FarmingPool |      |  FarmingPool |      |  FarmingPool |
+          |  pool_id = 1 |      |  pool_id = 2 |      |  pool_id = N |
+          +--------------+      +--------------+      +--------------+
+                 ^                     ^                     ^
+                 |                     |                     |
+                 +---------------------+---------------------+
+                                       |
+                    queried back through the factory:
+                    get_pool / list_pools
+                    get_pools_by_asset / get_pools_by_asset_range
+                    get_pools_by_admin
+```
+
+The factory creates pools; each `create_pool` call deploys one `FarmingPool`
+from the configured pool WASM hash, initializes it, and records it in the
+factory registry under a monotonically increasing `pool_id`.
+
 - `get_pools_by_asset(asset, start_id, limit)`: Scans up to `MAX_POOL_SCAN_PER_CALL` (200) pool IDs per invocation.
 - `get_pools_by_asset_range(asset, start_id, scan_limit, limit)`: Allows callers to specify a custom scan window `scan_limit` (capped at 200).
 

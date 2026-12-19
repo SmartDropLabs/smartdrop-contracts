@@ -306,6 +306,10 @@ Emitted when the administrator transfers beneficiary rights.
 | `old_beneficiary` | `Address` | Beneficiary before the transfer. |
 | `new_beneficiary` | `Address` | Beneficiary after the transfer. |
 
+The old/new beneficiary field names are `old_beneficiary` (first tuple
+element) and `new_beneficiary` (second), so indexers can label both ends of
+the transfer directly from the payload rather than inferring direction.
+
 ### `sched_upd` and `vest_acc`
 Emitted after a successful vesting-date update or acceleration, respectively. Both carry the
 resulting `VestingSchedule` as the payload.
@@ -324,8 +328,9 @@ Emitted by `revoke` (admin-only, requires `revocable = true` and not already rev
 | Field | Rust Type | Description |
 | :--- | :--- | :--- |
 | `admin` | `Address` | The admin address that executed the revocation. |
+| `beneficiary` | `Address` | The schedule's beneficiary at revocation time. |
 | `vested` | `i128` | The total amount vested (and still claimable by the beneficiary) as of the revocation ledger. |
-| `unvested` | `i128` | The unvested remainder returned to admin immediately. |
+| `unvested` | `i128` | The unvested remainder returned to the original funder. |
 
 ### `adm_xfr`
 Emitted by `transfer_admin` when the vesting wallet admin is rotated.
