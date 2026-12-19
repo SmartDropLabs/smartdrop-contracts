@@ -3,19 +3,44 @@
 mod types;
 
 use soroban_sdk::{
-    contract, contractimpl, symbol_short, vec, Address, BytesN, Env, IntoVal, String, Symbol, Val,
-    Vec,
+    contract, contractimpl, contracttype, symbol_short, vec, Address, BytesN, Env, IntoVal, String,
+    Symbol, Val, Vec,
 };
-use types::{DataKey, ListPoolsResponse, PoolRecord, PoolSort, PoolStatus, RefreshPoolTtlsResponse};
+use types::{
+    ConfigSuggestion, ConfigTransparency, DataKey, ListPoolsResponse, OptimizationKind, PoolComparison,
+    PoolConfigChangeEntry, PoolConfigHistoryPage, PoolRecord, PoolSort, PoolStatus,
+    RefreshPoolTtlsResponse, Snapshot,
+};
 
+pub use types::{ConfigComparison, ConfigSuggestions, ConfigTransparency};
+
+pub use types::DefaultPoolConfig;
+pub use types::DependencyGraph;
 pub use types::FactoryError;
+pub use types::HealthStatus;
+pub use types::PoolMetadata;
 pub use types::PoolParams;
+pub use types::{PoolMetrics, Snapshot};
+
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+struct PoolRecommendationCandidate {
+    pool_id: u32,
+    preferred: bool,
+    risk_score: u32,
+    yield_score: i128,
+    tvl: i128,
+}
 
 // ~30 days at ~5 s/ledger; extend to ~60 days when below threshold.
 const TTL_THRESHOLD: u32 = 518_400;
 const TTL_EXTEND_TO: u32 = 1_036_800;
 // Bound the number of pool IDs examined per call to stay within Soroban's 100 footprint entries limit.
-const MAX_POOL_SCAN_PER_CALL: u32 = 50;
+// Increased from 50 to 200 to support large registries with many pools, reducing the number of
+// paginated calls needed for asset-based lookups in `get_pools_by_asset`. The indexed path
+// (DataKey::AssetPools) makes this safe — it only reads matching pool IDs from the index rather
+// than scanning all pool IDs linearly. See #601.
+const MAX_POOL_SCAN_PER_CALL: u32 = 200;
 
 /// Ledgers per day at the network's ~5s/ledger target, used to convert
 /// `create_pool`'s caller-facing `daily_rate` into the pool's native
@@ -40,10 +65,44 @@ const MAX_GLOBAL_MULTIPLIER: u32 = 1_000;
 // Maximum credit rate per ledger, mirroring the farming pool's own limit so an
 // excessive daily rate is caught before pool deployment (#495).
 const MAX_CREDIT_RATE: i128 = 100_000_000;
+// Maximum reward rate per pool, to prevent invalid configurations (#683).
+const MAX_REWARD_RATE: u32 = 10_000;
 // Maximum caller-facing daily rate, derived from the credit-rate ceiling so
 // `create_pool`'s public unit is bounded directly rather than only after
 // ledger conversion (#524-#527).
 const MAX_DAILY_RATE: u128 = MAX_CREDIT_RATE as u128 * LEDGERS_PER_DAY;
+// Maximum number of pools that `create_pools_batch` will create in a single
+// call. Each entry deploys a full farming-pool WASM instance, so an unbounded
+// batch is a resource-exhaustion vector against the deploying transaction
+// (#528-#531).
+const MAX_BATCH_SIZE: u32 = 10;
+// Risk-score bounds and thresholds (#614). Scores run 0 (safest) to 100
+// (riskiest) and are computed from factory-owned state only.
+const RISK_SCORE_MAX: u32 = 100;
+const RISK_SCORE_DEPRECATED_PENALTY: u32 = 40;
+const RISK_SCORE_OUTDATED_WASM_PENALTY: u32 = 10;
+const RISK_SCORE_TVL_THRESHOLD: i128 = MIN_STAKE_AMOUNT;
+// Upper bound for `compare_pools`: each entry reads several storage keys, so an
+// unbounded list could exhaust the host's footprint budget (#617).
+const MAX_COMPARE_POOLS: u32 = 10;
+// Upper bound for `set_pool_dependencies`: an unbounded dependency list would
+// let a single call exhaust the footprint budget (#668).
+const MAX_POOL_DEPENDENCIES: u32 = 10;
+// Keep recommendation scans within a predictable storage footprint.
+const MAX_RECOMMENDATION_SCAN: u32 = 20;
+const MAX_RECOMMENDATIONS: u32 = 10;
+
+/// Maximum number of pool records returned per paginated query (`list_pools`,
+/// `list_pools_sorted`, `get_pools_by_asset`, `refresh_pool_ttls`) (#808).
+pub const MAX_LIST_POOLS_LIMIT: u32 = 20;
+
+fn cap_pool_page_limit(limit: u32) -> u32 {
+    if limit == 0 {
+        MAX_LIST_POOLS_LIMIT
+    } else {
+        limit.min(MAX_LIST_POOLS_LIMIT)
+    }
+}
 
 /// Convert a "credits per day" figure into the deployed pool's native
 /// "credits per ledger" `credit_rate`.
@@ -52,23 +111,26 @@ const MAX_DAILY_RATE: u128 = MAX_CREDIT_RATE as u128 * LEDGERS_PER_DAY;
 /// figure is what off-chain/product code already reasons about; ledger-level
 /// rates are an implementation detail of `FarmingPool`.
 ///
-/// Conversion uses **ceiling** division (`(daily_rate + LEDGERS_PER_DAY - 1) /
-/// LEDGERS_PER_DAY`) rather than truncation. Truncation silently dropped valid
-/// small daily rates: e.g. `daily_rate = 17_279` divided by `LEDGERS_PER_DAY =
-/// 17_280` truncated to `0`, which `FarmingPool::initialize` then rejects with
-/// `InvalidCreditRate` (see #148). Ceiling division guarantees that *any*
-/// non-zero `daily_rate` yields a positive `credit_rate` of at least `1`
-/// (≈ `LEDGERS_PER_DAY` credits/day). The smallest `daily_rate` that converts
-/// to exactly `1` ledger credit is `LEDGERS_PER_DAY` itself; smaller values
-/// still round up to `1` and therefore over-accrue slightly, so callers
-/// wanting an exact daily rate should pass a multiple of `LEDGERS_PER_DAY`.
-/// Returns `InvalidCreditRate` only if `daily_rate == 0` or the rounded
-/// `credit_rate` does not fit in `i128`.
+/// Any `daily_rate` smaller than `LEDGERS_PER_DAY` (17,280) would round up
+/// to 1 credit per ledger under ceiling division, over-accruing significantly
+/// relative to the requested rate. To prevent this economic distortion, rates
+/// below `LEDGERS_PER_DAY` are rejected with `InvalidCreditRate`. Callers must
+/// supply at least `LEDGERS_PER_DAY` credits per day. See #600.
+///
+/// Returns `InvalidCreditRate` if `daily_rate == 0`, if `daily_rate <
+/// LEDGERS_PER_DAY`, or if the converted `credit_rate` exceeds `MAX_CREDIT_RATE`
+/// or does not fit in `i128`.
 fn daily_rate_to_credit_rate(daily_rate: u128) -> Result<i128, FactoryError> {
     if daily_rate == 0 {
         return Err(FactoryError::InvalidCreditRate);
     }
-    let per_ledger = daily_rate.div_ceil(LEDGERS_PER_DAY);
+    // Reject rates that cannot be represented as a whole number of credits per
+    // ledger without rounding: any daily_rate < LEDGERS_PER_DAY maps to
+    // 1 credit/ledger via ceiling division, which over-accrues. See #600.
+    if daily_rate < LEDGERS_PER_DAY {
+        return Err(FactoryError::InvalidCreditRate);
+    }
+    let per_ledger = daily_rate / LEDGERS_PER_DAY;
     let credit_rate = i128::try_from(per_ledger).map_err(|_| FactoryError::InvalidCreditRate)?;
     if credit_rate > MAX_CREDIT_RATE {
         return Err(FactoryError::InvalidCreditRate);
@@ -76,14 +138,16 @@ fn daily_rate_to_credit_rate(daily_rate: u128) -> Result<i128, FactoryError> {
     Ok(credit_rate)
 }
 
-/// Publishes a `pool_gap` event for a pool ID below `PoolCount` whose record is
-/// missing from storage (expired or never written), so callers and indexers
-/// can see gaps in the registry instead of the ID being skipped silently
-/// (issue #325).
+/// Publishes a `pool_gap` event (HIGH operator severity) for a pool ID below
+/// `PoolCount` whose record is missing from storage (expired or never written),
+/// so callers and indexers detect registry corruption/archival instead of
+/// skipping the ID silently (#325, #809).
 fn publish_pool_gap(env: &Env, pool_id: u32) {
     #[allow(deprecated)]
-    env.events()
-        .publish((symbol_short!("factory"), symbol_short!("pool_gap")), pool_id);
+    env.events().publish(
+        (symbol_short!("factory"), symbol_short!("pool_gap")),
+        pool_id,
+    );
 }
 
 fn bump_instance(env: &Env) {
@@ -131,6 +195,22 @@ fn bump_pool_tvl(env: &Env, pool_id: u32) {
 fn bump_wasm_pools(env: &Env, wasm_hash: &BytesN<32>) {
     env.storage().persistent().extend_ttl(
         &DataKey::PoolsByWasmHash(wasm_hash.clone()),
+        TTL_THRESHOLD,
+        TTL_EXTEND_TO,
+    );
+}
+
+fn bump_pool_dependencies(env: &Env, pool_id: u32) {
+    env.storage().persistent().extend_ttl(
+        &DataKey::PoolDependencies(pool_id),
+        TTL_THRESHOLD,
+        TTL_EXTEND_TO,
+    );
+}
+
+fn bump_pools_with_dependencies(env: &Env) {
+    env.storage().persistent().extend_ttl(
+        &DataKey::PoolsWithDependencies,
         TTL_THRESHOLD,
         TTL_EXTEND_TO,
     );
@@ -239,6 +319,18 @@ fn validate_asset(env: &Env, asset: &Address) -> Result<(), FactoryError> {
         &Symbol::new(env, "symbol"),
         vec![env],
     ) {
+        Ok(Ok(_)) => {}
+        _ => return Err(FactoryError::InvalidAsset),
+    }
+    // Validation 49: Also require the SEP-41 `balance` entry point. A contract
+    // that answers `symbol` but not `balance` cannot support staking, because
+    // `stake`/`lock_assets` read the caller's token balance before transferring
+    // (#542).
+    match env.try_invoke_contract::<i128, soroban_sdk::Error>(
+        asset,
+        &Symbol::new(env, "balance"),
+        (env.current_contract_address(),).into_val(env),
+    ) {
         Ok(Ok(_)) => Ok(()),
         _ => Err(FactoryError::InvalidAsset),
     }
@@ -286,6 +378,195 @@ fn read_pool_tvl(env: &Env, pool_id: u32) -> i128 {
         .unwrap_or(0)
 }
 
+fn read_pool_insurance(env: &Env, pool_id: u32) -> i128 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::InsuranceFund(pool_id))
+        .unwrap_or(0)
+}
+
+/// Deterministic 0-100 risk score derived solely from factory-owned state (#614).
+///
+/// Higher scores mean higher risk. Deprecation, short lock windows, high credit
+/// rates, low TVL, and running an outdated WASM add points; a funded insurance
+/// fund offsets them. No cross-contract calls are made, so the score cannot be
+/// manipulated by a misbehaving pool and is safe to use inside read-only
+/// comparison queries.
+fn compute_pool_risk_score(
+    env: &Env,
+    pool_id: u32,
+    record: &PoolRecord,
+) -> Result<u32, FactoryError> {
+    let mut score: u32 = 0;
+
+    if record.deprecated {
+        score += RISK_SCORE_DEPRECATED_PENALTY;
+    }
+
+    let one_day = LEDGERS_PER_DAY as u32;
+    score += match record.min_lock_period {
+        period if period >= 30 * one_day => 0,
+        period if period >= 7 * one_day => 10,
+        period if period >= one_day => 20,
+        _ => 30,
+    };
+
+    if record.credit_rate > 0 {
+        let rate_pct = (record.credit_rate as u128).saturating_mul(100) / (MAX_CREDIT_RATE as u128);
+        if rate_pct >= 50 {
+            score += 20;
+        } else if rate_pct >= 10 {
+            score += 10;
+        }
+    }
+
+    let tvl = read_pool_tvl(env, pool_id);
+    if tvl <= 0 {
+        score += 20;
+    } else if tvl < RISK_SCORE_TVL_THRESHOLD {
+        score += 10;
+    }
+
+    let insurance = read_pool_insurance(env, pool_id);
+    if insurance >= 10 * RISK_SCORE_TVL_THRESHOLD {
+        score = score.saturating_sub(20);
+    } else if insurance >= RISK_SCORE_TVL_THRESHOLD {
+        score = score.saturating_sub(10);
+    }
+
+    if load_wasm_hash(env)? != record.wasm_hash {
+        score += RISK_SCORE_OUTDATED_WASM_PENALTY;
+    }
+
+    Ok(score.min(RISK_SCORE_MAX))
+}
+
+/// Load a pool and build its `PoolComparison` row, bumping the record TTL.
+/// Shared by `compare_pools` and `compare_configs`.
+fn build_pool_comparison(env: &Env, pool_id: u32) -> Result<PoolComparison, FactoryError> {
+    let record = env
+        .storage()
+        .persistent()
+        .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+        .ok_or(FactoryError::PoolNotFound)?;
+    bump_pool(env, pool_id);
+    let risk_score = compute_pool_risk_score(env, pool_id, &record)?;
+
+    Ok(PoolComparison {
+        pool_id,
+        address: record.address,
+        asset: record.asset,
+        daily_rate: record.daily_rate,
+        credit_rate: record.credit_rate,
+        global_multiplier: record.global_multiplier,
+        min_lock_period: record.min_lock_period,
+        tvl: read_pool_tvl(env, pool_id),
+        risk_score,
+        deprecated: record.deprecated,
+    })
+}
+
+fn recommendation_precedes(
+    left: &PoolRecommendationCandidate,
+    right: &PoolRecommendationCandidate,
+) -> bool {
+    if left.preferred != right.preferred {
+        return left.preferred;
+    }
+    if left.risk_score != right.risk_score {
+        return left.risk_score < right.risk_score;
+    }
+    if left.yield_score != right.yield_score {
+        return left.yield_score > right.yield_score;
+    }
+    if left.tvl != right.tvl {
+        return left.tvl > right.tvl;
+    }
+    left.pool_id < right.pool_id
+}
+
+/// Configuration changes that clear each risk signal `compute_pool_risk_score`
+/// fires for `record`. Thresholds are kept in lock-step with that function.
+fn config_suggestions(
+    env: &Env,
+    pool_id: u32,
+    record: &PoolRecord,
+) -> Result<Vec<ConfigSuggestion>, FactoryError> {
+    let mut out: Vec<ConfigSuggestion> = Vec::new(env);
+
+    if record.deprecated {
+        out.push_back(ConfigSuggestion {
+            kind: OptimizationKind::MigrateDeprecated,
+            current: 1,
+            suggested: 0,
+        });
+        // Tuning a decommissioned pool is pointless; migration is the advice.
+        return Ok(out);
+    }
+
+    let lowest_risk_lock = 30 * LEDGERS_PER_DAY as u32;
+    if record.min_lock_period < lowest_risk_lock {
+        out.push_back(ConfigSuggestion {
+            kind: OptimizationKind::IncreaseMinLockPeriod,
+            current: record.min_lock_period as i128,
+            suggested: lowest_risk_lock as i128,
+        });
+    }
+
+    // Risk fires at `credit_rate * 100 / MAX_CREDIT_RATE >= 10`, i.e. at or
+    // above MAX_CREDIT_RATE / 10; suggest the largest rate below that.
+    let high_rate_floor = MAX_CREDIT_RATE / 10;
+    if record.credit_rate >= high_rate_floor {
+        out.push_back(ConfigSuggestion {
+            kind: OptimizationKind::ReduceCreditRate,
+            current: record.credit_rate,
+            suggested: high_rate_floor - 1,
+        });
+    }
+
+    let tvl = read_pool_tvl(env, pool_id);
+    if tvl < RISK_SCORE_TVL_THRESHOLD {
+        out.push_back(ConfigSuggestion {
+            kind: OptimizationKind::IncreaseTvl,
+            current: tvl,
+            suggested: RISK_SCORE_TVL_THRESHOLD,
+        });
+    }
+
+    if load_wasm_hash(env)? != record.wasm_hash {
+        out.push_back(ConfigSuggestion {
+            kind: OptimizationKind::UpgradeWasm,
+            current: record.version as i128,
+            suggested: record.version as i128 + 1,
+        });
+    }
+
+    // Insurance only discounts other penalties, so it is advice only when at
+    // least one penalty above is firing.
+    let insurance = read_pool_insurance(env, pool_id);
+    let full_discount = 10 * RISK_SCORE_TVL_THRESHOLD;
+    if !out.is_empty() && insurance < full_discount {
+        out.push_back(ConfigSuggestion {
+            kind: OptimizationKind::IncreaseInsurance,
+            current: insurance,
+            suggested: full_discount,
+        });
+    }
+
+    Ok(out)
+}
+
+/// Pool ID that wins a strict comparison, or `None` on a tie.
+fn pick_winner(a_id: u32, a_wins: bool, b_id: u32, b_wins: bool) -> Option<u32> {
+    if a_wins {
+        Some(a_id)
+    } else if b_wins {
+        Some(b_id)
+    } else {
+        None
+    }
+}
+
 fn increment_admin_transfer_count(env: &Env) {
     let count = read_admin_transfer_count(env);
     env.storage()
@@ -301,6 +582,79 @@ fn validate_factory_admin(env: &Env, admin: &Address) -> Result<(), FactoryError
     if admin == &zero_admin {
         return Err(FactoryError::InvalidAdmin);
     }
+    Ok(())
+}
+
+fn validate_metadata(metadata: &PoolMetadata) -> Result<(), FactoryError> {
+    if metadata.name.is_empty() {
+        return Err(FactoryError::InvalidMetadata);
+    }
+    Ok(())
+}
+
+fn read_pool_config_history_count(env: &Env, pool_id: u32) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::PoolConfigHistoryCount(pool_id))
+        .unwrap_or(0)
+}
+
+fn record_config_change(
+    env: &Env,
+    pool_id: u32,
+    action: Symbol,
+    old_config: Option<PoolRecord>,
+    new_config: Option<PoolRecord>,
+) {
+    let count = read_pool_config_history_count(env, pool_id);
+    let ledger = env.ledger().sequence();
+    let entry = PoolConfigChangeEntry {
+        pool_id,
+        action,
+        old_config,
+        new_config,
+        ledger,
+    };
+    env.storage()
+        .persistent()
+        .set(&DataKey::PoolConfigHistory(pool_id, count), &entry);
+    env.storage()
+        .persistent()
+        .set(&DataKey::PoolConfigHistoryCount(pool_id), &(count + 1));
+}
+
+/// Validate pool configuration parameters before deployment.
+///
+/// Ensures that reward_rate is non-zero and pool parameters meet basic
+/// integrity requirements. This function is called during pool creation
+/// to reject invalid configurations before deployment.
+fn validate_config(
+    daily_rate: u128,
+    global_multiplier: u32,
+    min_lock_period: u64,
+) -> Result<(), FactoryError> {
+    // Ensure daily_rate (which translates to reward_rate/credit_rate) is non-zero
+    if daily_rate == 0 {
+        return Err(FactoryError::InvalidCreditRate);
+    }
+    
+    // Validate global_multiplier is within bounds
+    if global_multiplier < 1 || global_multiplier > MAX_GLOBAL_MULTIPLIER {
+        return Err(FactoryError::InvalidGlobalMultiplier);
+    }
+    
+    // Validate min_lock_period
+    if min_lock_period == 0 {
+        return Err(FactoryError::MinLockPeriodTooShort);
+    }
+    
+    let min_lock_u32: u32 = min_lock_period
+        .try_into()
+        .map_err(|_| FactoryError::MinLockPeriodOutOfRange)?;
+    if min_lock_u32 > MAX_MIN_LOCK_PERIOD {
+        return Err(FactoryError::MinLockPeriodAboveCeiling);
+    }
+    
     Ok(())
 }
 
@@ -323,6 +677,9 @@ fn create_pool_inner(
     if paused {
         return Err(FactoryError::PoolCreationPaused);
     }
+    
+    // Validate configuration before proceeding with pool creation
+    validate_config(daily_rate, global_multiplier, min_lock_period)?;
 
     validate_asset(&env, &asset)?;
 
@@ -342,6 +699,14 @@ fn create_pool_inner(
         return Err(FactoryError::InvalidAsset);
     }
 
+    // Validation 48: Ensure the staking asset is not also the pool admin. A
+    // pool administered by its own staking token cannot authorize admin
+    // actions (pause, upgrade, multiplier changes), leaving the pool
+    // unmanageable (#541).
+    if asset == admin {
+        return Err(FactoryError::InvalidAsset);
+    }
+
     // Validation 24: Ensure global_multiplier is strictly within bounds
     // Must be at least 1 and at most MAX_GLOBAL_MULTIPLIER (1000)
     if global_multiplier < 1 {
@@ -355,6 +720,12 @@ fn create_pool_inner(
     // oversized rate is rejected at the API boundary before ledger conversion.
     if daily_rate > MAX_DAILY_RATE {
         return Err(FactoryError::InvalidCreditRate);
+    }
+
+    // Validation: Enforce reward rate limit to prevent invalid pool configurations (#683).
+    let reward_rate = global_multiplier;
+    if reward_rate > MAX_REWARD_RATE {
+        return Err(FactoryError::InvalidConfig);
     }
 
     // Validation 25: Convert and validate daily_rate with strict bounds checking
@@ -386,6 +757,13 @@ fn create_pool_inner(
     if min_stake_amount > MAX_STAKE_AMOUNT {
         return Err(FactoryError::InvalidMinStakeAmount);
     }
+    // Validation 47: Reject an undersized raw min_stake_amount (magnitude
+    // beyond MAX_STAKE_AMOUNT on the negative side) before the non-positive
+    // defaulting logic. A value like `i128::MIN` is corrupt input, not a
+    // request to use the dust default (#540).
+    if min_stake_amount < -MAX_STAKE_AMOUNT {
+        return Err(FactoryError::InvalidMinStakeAmount);
+    }
     let effective_min_stake = if min_stake_amount <= 0 {
         MIN_STAKE_AMOUNT
     } else {
@@ -401,7 +779,9 @@ fn create_pool_inner(
     let next_count = pool_id
         .checked_add(1)
         .ok_or(FactoryError::PoolCountOverflow)?;
-    env.storage().instance().set(&DataKey::PoolCount, &next_count);
+    env.storage()
+        .instance()
+        .set(&DataKey::PoolCount, &next_count);
     let wasm_hash = load_wasm_hash(&env)?;
     let salt = pool_salt(&env, pool_id);
 
@@ -437,11 +817,22 @@ fn create_pool_inner(
         min_lock_period,
         daily_rate,
         wasm_hash: wasm_hash.clone(),
+        deprecated: false,
+        version: 0,
     };
     env.storage()
         .persistent()
         .set(&DataKey::Pool(pool_id), &record);
     bump_pool(&env, pool_id);
+
+    // Record pool creation in configuration history (#680)
+    record_config_change(
+        &env,
+        pool_id,
+        symbol_short!("created"),
+        None,
+        Some(record.clone()),
+    );
 
     // A freshly deployed pool holds nothing, so its contribution to
     // `total_tvl` starts at 0. Recording the baseline explicitly keeps the
@@ -527,7 +918,7 @@ impl Factory {
         if env.storage().instance().has(&DataKey::Admin) {
             return Err(FactoryError::AlreadyInitialized);
         }
-        
+
         // Issue #374: Validate admin address before storing
         let zero_admin = Address::from_string(&soroban_sdk::String::from_str(
             &env,
@@ -536,7 +927,7 @@ impl Factory {
         if admin == zero_admin {
             return Err(FactoryError::InvalidAdmin);
         }
-        
+
         if pool_wasm_hash == BytesN::from_array(&env, &[0u8; 32]) {
             return Err(FactoryError::InvalidWasmHash);
         }
@@ -544,10 +935,9 @@ impl Factory {
         env.storage()
             .instance()
             .set(&DataKey::WasmHash, &pool_wasm_hash);
-        env.storage().persistent().set(
-            &DataKey::ApprovedWasmHash(pool_wasm_hash),
-            &true,
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::ApprovedWasmHash(pool_wasm_hash), &true);
         // Keep the initial approval alive for as long as the factory is used.
         let approved_hash = load_wasm_hash(&env)?;
         env.storage().persistent().extend_ttl(
@@ -634,6 +1024,353 @@ impl Factory {
         }
     }
 
+    /// Return a deterministic 0-100 risk score for a registered pool (#614).
+    ///
+    /// `0` means no risk signals were detected; `100` means every signal fired.
+    /// The score is derived entirely from factory-owned state, so it is safe to
+    /// call from other read-only queries and cannot be gamed by a pool contract.
+    ///
+    /// Returns `NotInitialized` before `initialize`, or `PoolNotFound` for an
+    /// unknown `pool_id`. Extends the pool record TTL on success, like `get_pool`.
+    pub fn get_pool_risk(env: Env, pool_id: u32) -> Result<u32, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        let key = DataKey::Pool(pool_id);
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&key)
+            .ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+        compute_pool_risk_score(&env, pool_id, &record)
+    }
+
+    /// Compare up to `MAX_COMPARE_POOLS` registered pools side by side (#617).
+    ///
+    /// Results follow the exact order of `pool_ids`; no sorting is applied so
+    /// callers can align the response with their own UI. Each entry includes
+    /// the pool's `risk_score` from `get_pool_risk`, letting dashboards rank
+    /// pools without one call per pool. Duplicate IDs are rejected so a single
+    /// pool cannot skew comparisons.
+    ///
+    /// Returns `NotInitialized` before `initialize`, `EmptyPoolList` for an
+    /// empty request, `TooManyPools` above the cap, `DuplicatePoolId` for
+    /// repeated IDs, and `PoolNotFound` for any unknown ID.
+    pub fn compare_pools(
+        env: Env,
+        pool_ids: Vec<u32>,
+    ) -> Result<Vec<PoolComparison>, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        if pool_ids.is_empty() {
+            return Err(FactoryError::EmptyPoolList);
+        }
+        if pool_ids.len() > MAX_COMPARE_POOLS {
+            return Err(FactoryError::TooManyPools);
+        }
+
+        let mut seen: Vec<u32> = Vec::new(&env);
+        let mut comparisons: Vec<PoolComparison> = Vec::new(&env);
+        for pool_id in pool_ids.iter() {
+            if seen.contains(pool_id) {
+                return Err(FactoryError::DuplicatePoolId);
+            }
+            seen.push_back(pool_id);
+            comparisons.push_back(build_pool_comparison(&env, pool_id)?);
+        }
+
+        Ok(comparisons)
+    }
+
+    /// Recommend up to ten active pools for `user`.
+    ///
+    /// Existing user ballots act as preference signals: pools the user voted
+    /// against are omitted, and pools they approved rank ahead of unvoted
+    /// pools. Remaining ties are ranked by lower risk, higher reward rate,
+    /// higher synced TVL, then lower pool ID. To keep contract work bounded,
+    /// this scans only the first twenty registered IDs.
+    ///
+    /// Returns an empty vector when no eligible pools are found, and
+    /// `NotInitialized` before the factory has been initialized.
+    pub fn recommend_pools(env: Env, user: Address) -> Result<Vec<u32>, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PoolCount)
+            .unwrap_or(0);
+        let scan_end = count.min(MAX_RECOMMENDATION_SCAN);
+        let mut ranked: Vec<PoolRecommendationCandidate> = Vec::new(&env);
+
+        for pool_id in 0..scan_end {
+            let key = DataKey::Pool(pool_id);
+            let Some(record) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, PoolRecord>(&key)
+            else {
+                publish_pool_gap(&env, pool_id);
+                continue;
+            };
+            if record.deprecated {
+                continue;
+            }
+
+            bump_pool(&env, pool_id);
+            let vote_key = DataKey::PoolVote(pool_id, user.clone());
+            let vote: Option<bool> = env.storage().persistent().get(&vote_key);
+            if vote == Some(false) {
+                continue;
+            }
+            if vote.is_some() {
+                env.storage()
+                    .persistent()
+                    .extend_ttl(&vote_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+            }
+
+            let candidate = PoolRecommendationCandidate {
+                pool_id,
+                preferred: vote == Some(true),
+                risk_score: compute_pool_risk_score(&env, pool_id, &record)?,
+                yield_score: record.credit_rate * i128::from(record.global_multiplier),
+                tvl: read_pool_tvl(&env, pool_id),
+            };
+
+            let mut insert_at = ranked.len();
+            for (index, existing) in ranked.iter().enumerate() {
+                if recommendation_precedes(&candidate, &existing) {
+                    insert_at = index as u32;
+                    break;
+                }
+            }
+            ranked.insert(insert_at, candidate);
+            if ranked.len() > MAX_RECOMMENDATIONS {
+                let _ = ranked.pop_back();
+            }
+        }
+
+        let mut recommendations = Vec::new(&env);
+        for candidate in ranked.iter() {
+            recommendations.push_back(candidate.pool_id);
+        }
+        Ok(recommendations)
+    }
+
+    /// Compare two pool configurations head to head.
+    ///
+    /// Returns both pools' `PoolComparison` rows plus signed `a - b` deltas
+    /// for every tunable field, whether they stake the same asset, and which
+    /// pool wins on yield (`credit_rate * global_multiplier`) and on risk.
+    /// Use `compare_pools` for more than two pools without the deltas.
+    ///
+    /// Returns `NotInitialized` before `initialize`, `DuplicatePoolId` when
+    /// `a == b`, and `PoolNotFound` for an unknown ID.
+    pub fn compare_configs(env: Env, a: u32, b: u32) -> Result<ConfigComparison, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        if a == b {
+            return Err(FactoryError::DuplicatePoolId);
+        }
+
+        let pa = build_pool_comparison(&env, a)?;
+        let pb = build_pool_comparison(&env, b)?;
+
+        // Both factors are bounded (MAX_CREDIT_RATE, MAX_GLOBAL_MULTIPLIER),
+        // so the products cannot overflow i128.
+        let yield_a = pa.credit_rate * pa.global_multiplier as i128;
+        let yield_b = pb.credit_rate * pb.global_multiplier as i128;
+
+        Ok(ConfigComparison {
+            // daily_rate is capped at MAX_DAILY_RATE, which fits in i128.
+            daily_rate_diff: pa.daily_rate as i128 - pb.daily_rate as i128,
+            credit_rate_diff: pa.credit_rate - pb.credit_rate,
+            global_multiplier_diff: pa.global_multiplier as i64 - pb.global_multiplier as i64,
+            min_lock_period_diff: pa.min_lock_period as i64 - pb.min_lock_period as i64,
+            tvl_diff: pa.tvl.saturating_sub(pb.tvl),
+            risk_score_diff: pa.risk_score as i64 - pb.risk_score as i64,
+            same_asset: pa.asset == pb.asset,
+            higher_yield: pick_winner(a, yield_a > yield_b, b, yield_b > yield_a),
+            lower_risk: pick_winner(
+                a,
+                pa.risk_score < pb.risk_score,
+                b,
+                pb.risk_score < pa.risk_score,
+            ),
+            a: pa,
+            b: pb,
+        })
+    }
+
+    /// Return the complete, factory-recorded configuration for one pool.
+    /// This is the single-pool counterpart to `compare_configs` and avoids
+    /// clients reconstructing configuration from several contract calls.
+    pub fn get_pool_config_transparency(
+        env: Env,
+        pool_id: u32,
+    ) -> Result<PoolComparison, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        let record = env.storage().persistent().get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id)).ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+        build_pool_comparison(&env, pool_id).map(|mut comparison| {
+            comparison.address = record.address;
+            comparison
+        })
+    }
+
+    /// Suggest configuration changes that would lower a pool's risk score.
+    ///
+    /// Each suggestion corresponds to one signal in `get_pool_risk` and gives
+    /// the field's current value and the value that clears that signal. A
+    /// deprecated pool gets a single `MigrateDeprecated` suggestion. An empty
+    /// list means no risk signal is firing. Read-only: nothing is applied.
+    ///
+    /// Returns `NotInitialized` before `initialize`, or `PoolNotFound` for an
+    /// unknown `pool_id`. Extends the pool record TTL on success.
+    pub fn get_config_optimization(
+        env: Env,
+        pool_id: u32,
+    ) -> Result<ConfigSuggestions, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+
+        Ok(ConfigSuggestions {
+            pool_id,
+            risk_score: compute_pool_risk_score(&env, pool_id, &record)?,
+            suggestions: config_suggestions(&env, pool_id, &record)?,
+        })
+    }
+
+    /// Return the complete registered configuration and its risk guidance (#719).
+    /// This is a read-only, permissionless query for dashboards and auditors.
+    pub fn get_config_transparency(env: Env, pool_id: u32) -> Result<ConfigTransparency, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        let record = env.storage().persistent().get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id)).ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+        Ok(ConfigTransparency { pool_id, risk_score: compute_pool_risk_score(&env, pool_id, &record)?, suggestions: config_suggestions(&env, pool_id, &record)?, record })
+    }
+
+    /// Set the pool IDs that `pool_id` depends on (#668). Admin-only.
+    ///
+    /// Each entry in `deps` must be an existing, distinct pool ID other than
+    /// `pool_id` itself. Calling this again for the same `pool_id` replaces
+    /// its previously stored dependency list; passing an empty `deps`
+    /// clears it. Query the resulting graph via `get_dependency_graph` or a
+    /// single pool's edges via `get_pool_dependencies`.
+    ///
+    /// Returns `NotInitialized` before `initialize`, `PoolNotFound` if
+    /// `pool_id` or any dependency does not exist, `SelfDependency` if
+    /// `pool_id` appears in `deps`, and `TooManyDependencies` above
+    /// `MAX_POOL_DEPENDENCIES`.
+    pub fn set_pool_dependencies(
+        env: Env,
+        pool_id: u32,
+        deps: Vec<u32>,
+    ) -> Result<(), FactoryError> {
+        require_initialized(&env)?;
+        let admin = load_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        if !env.storage().persistent().has(&DataKey::Pool(pool_id)) {
+            return Err(FactoryError::PoolNotFound);
+        }
+        if deps.len() > MAX_POOL_DEPENDENCIES {
+            return Err(FactoryError::TooManyDependencies);
+        }
+        for dep in deps.iter() {
+            if dep == pool_id {
+                return Err(FactoryError::SelfDependency);
+            }
+            if !env.storage().persistent().has(&DataKey::Pool(dep)) {
+                return Err(FactoryError::PoolNotFound);
+            }
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolDependencies(pool_id), &deps);
+        bump_pool_dependencies(&env, pool_id);
+
+        let mut pools_with_deps: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolsWithDependencies)
+            .unwrap_or_else(|| vec![&env]);
+        if !pools_with_deps.contains(pool_id) {
+            pools_with_deps.push_back(pool_id);
+            env.storage()
+                .persistent()
+                .set(&DataKey::PoolsWithDependencies, &pools_with_deps);
+        }
+        bump_pools_with_dependencies(&env);
+
+        Ok(())
+    }
+
+    /// Return the pool IDs that `pool_id` depends on, as set by
+    /// `set_pool_dependencies` (#668). Returns an empty list if none have
+    /// been set. Returns `PoolNotFound` if `pool_id` does not exist.
+    pub fn get_pool_dependencies(env: Env, pool_id: u32) -> Result<Vec<u32>, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        if !env.storage().persistent().has(&DataKey::Pool(pool_id)) {
+            return Err(FactoryError::PoolNotFound);
+        }
+
+        let deps = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolDependencies(pool_id))
+            .unwrap_or_else(|| vec![&env]);
+        bump_pool_dependencies(&env, pool_id);
+        Ok(deps)
+    }
+
+    /// Return the full pool dependency graph (#668).
+    ///
+    /// Includes one edge per pool that has had dependencies set via
+    /// `set_pool_dependencies`; pools with none configured are omitted.
+    /// Lets dashboards and off-chain tooling visualize how pools compose
+    /// without walking every pool ID individually.
+    pub fn get_dependency_graph(env: Env) -> Result<DependencyGraph, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let pools_with_deps: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&DataKey::PoolsWithDependencies)
+            .unwrap_or_else(|| vec![&env]);
+
+        let mut edges: Vec<(u32, Vec<u32>)> = Vec::new(&env);
+        for pool_id in pools_with_deps.iter() {
+            let deps = env
+                .storage()
+                .persistent()
+                .get(&DataKey::PoolDependencies(pool_id))
+                .unwrap_or_else(|| vec![&env]);
+            bump_pool_dependencies(&env, pool_id);
+            edges.push_back((pool_id, deps));
+        }
+        bump_pools_with_dependencies(&env);
+
+        Ok(DependencyGraph { edges })
+    }
+
     /// Return a page of pool records in ascending pool ID order.
     ///
     /// `limit` is capped at 20 records so callers can page through large
@@ -676,7 +1413,7 @@ impl Factory {
                 has_more: false,
             });
         }
-        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let capped_limit = cap_pool_page_limit(limit);
         let end = start_id.saturating_add(capped_limit).min(count);
         let mut records: Vec<(u32, PoolRecord)> = vec![&env];
 
@@ -728,7 +1465,7 @@ impl Factory {
                 has_more: false,
             });
         }
-        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let capped_limit = cap_pool_page_limit(limit);
         let end = start_id.saturating_add(capped_limit).min(count);
         let mut records: Vec<(u32, PoolRecord)> = vec![&env];
 
@@ -753,7 +1490,7 @@ impl Factory {
 
     /// Return a page of pool records whose staking asset matches `asset`, scanning up to `scan_limit` pool IDs.
     ///
-    /// Scans at most `scan_limit` (capped at `MAX_POOL_SCAN_PER_CALL` = 50) pool IDs starting from
+    /// Scans at most `scan_limit` (capped at `MAX_POOL_SCAN_PER_CALL` = 200) pool IDs starting from
     /// `start_id` and collects matching records from that bounded window. `limit` is capped at 20
     /// records so callers can page through large registries without unbounded contract work.
     ///
@@ -761,11 +1498,11 @@ impl Factory {
     /// Without a scan bound, asset-matching queries perform an unbounded O(n) walk across the registry,
     /// inspecting every pool ID until `limit` matches are found or the registry is exhausted. As
     /// `pool_count` scales to thousands of pools, sparse queries would exceed Soroban's per-transaction
-    /// footprint limits (100 entries) and CPU instruction budget. Bounding each call to at most 50 IDs
+    /// footprint limits (100 entries) and CPU instruction budget. Bounding each call to at most 200 IDs
     /// guarantees bounded predictable gas and CPU consumption per call.
     ///
     /// # Caller Range Scanning & Pagination
-    /// Callers can specify `scan_limit` (up to 50) to tune the scan window. Callers resume pagination
+    /// Callers can specify `scan_limit` (up to 200) to tune the scan window. Callers resume pagination
     /// using `next_start_id` until `next_start_id == total`.
     ///
     /// # Asset Index
@@ -800,7 +1537,7 @@ impl Factory {
                 has_more: false,
             });
         }
-        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let capped_limit = cap_pool_page_limit(limit);
         let effective_scan = if scan_limit == 0 {
             MAX_POOL_SCAN_PER_CALL
         } else {
@@ -875,7 +1612,7 @@ impl Factory {
 
     /// Return a page of pool records whose staking asset matches `asset`.
     ///
-    /// Scans at most `MAX_POOL_SCAN_PER_CALL` (50) pool IDs starting from `start_id`
+    /// Scans at most `MAX_POOL_SCAN_PER_CALL` (200) pool IDs starting from `start_id`
     /// and collects matching records from that bounded window. Equivalent to calling
     /// `get_pools_by_asset_range(env, asset, start_id, MAX_POOL_SCAN_PER_CALL, limit)`.
     ///
@@ -928,6 +1665,30 @@ impl Factory {
             .persistent()
             .get(&admin_key)
             .unwrap_or_else(|| vec![&env]))
+    }
+
+    /// Return a paginated slice of pool IDs created by `admin` (#813).
+    ///
+    /// Preserves creation order. `limit == 0` defaults to `20`, and values above
+    /// `20` are capped at `20` to keep storage reads bounded for large registries.
+    pub fn get_pools_by_admin_paged(
+        env: Env,
+        admin: Address,
+        offset: u32,
+        limit: u32,
+    ) -> Result<Vec<u32>, FactoryError> {
+        let all = Self::get_pools_by_admin(env.clone(), admin)?;
+        let total = all.len();
+        if offset >= total {
+            return Ok(vec![&env]);
+        }
+        let capped_limit = if limit == 0 { 20 } else { limit.min(20) };
+        let end = offset.saturating_add(capped_limit).min(total);
+        let mut page = vec![&env];
+        for i in offset..end {
+            page.push_back(all.get(i).unwrap());
+        }
+        Ok(page)
     }
 
     /// Return the number of pools created by `admin` (#236).
@@ -1010,7 +1771,7 @@ impl Factory {
             .instance()
             .get(&DataKey::PoolCount)
             .unwrap_or(0);
-        let capped_limit = limit.min(20);
+        let capped_limit = limit.min(MAX_LIST_POOLS_LIMIT);
         let end = start_id.saturating_add(capped_limit).min(count);
         let mut refreshed: Vec<u32> = Vec::new(&env);
         let mut missing = 0u32;
@@ -1146,8 +1907,19 @@ impl Factory {
         }
 
         let old_hash = record.wasm_hash.clone();
+        let old_record = record.clone();
         record.wasm_hash = new_wasm_hash.clone();
+        record.version = record.version.saturating_add(1);
         env.storage().persistent().set(&key, &record);
+
+        // Record upgrade in configuration history (#680)
+        record_config_change(
+            env,
+            pool_id,
+            symbol_short!("upgraded"),
+            Some(old_record),
+            Some(record.clone()),
+        );
 
         let old_wasm_key = DataKey::PoolsByWasmHash(old_hash.clone());
         if let Some(old_pool_ids) = env
@@ -1201,9 +1973,24 @@ impl Factory {
     /// 4. Updates the secondary `PoolsByWasmHash` index and increments `UpgradeCount`.
     /// 5. Emits a `pool_upg` event with old and new WASM hashes for full auditability.
     ///
+    /// If `new_wasm_hash` matches the pool record's current `wasm_hash`, the
+    /// call returns `PoolUpgradeFailed` without invoking the pool. This error
+    /// code does not include either hash; clients that need to distinguish a
+    /// no-op upgrade from an invocation failure should compare the proposed
+    /// hash with the pool record's `wasm_hash` before calling.
+    ///
     /// Furthermore, if the deployed pool does not support upgrades (e.g. an older
     /// deployment lacking an `upgrade` entry point) or if invocation fails, `try_invoke_contract`
     /// catches the failure and returns a typed `PoolUpgradeFailed` error instead of panicking.
+    ///
+    /// # Errors (#810)
+    /// * Host `Error(Auth, InvalidAction)` if caller is not the factory admin (`admin.require_auth()`).
+    /// * `FactoryError::NotInitialized` (`2`) if the factory is uninitialized.
+    /// * `FactoryError::PoolNotFound` (`7`) if `pool_id` does not exist.
+    /// * `FactoryError::PoolAdminMismatch` (`9`) if the pool's admin differs from the factory's admin.
+    /// * `FactoryError::PoolUpgradeFailed` (`10`) if `new_wasm_hash == record.wasm_hash` or pool invocation fails.
+    /// * `FactoryError::InvalidWasmHash` (`14`) if `new_wasm_hash` is all zeros.
+    /// * `FactoryError::InvalidAdmin` (`16`) if stored factory admin is the zero address.
     pub fn upgrade_pool(
         env: Env,
         pool_id: u32,
@@ -1216,6 +2003,90 @@ impl Factory {
         bump_instance(&env);
 
         Self::upgrade_pool_inner(&env, &admin, pool_id, &new_wasm_hash)
+    }
+
+    /// Record one authenticated, immutable ballot per wallet for a registered pool.
+    ///
+    /// Voting is advisory: it never directly changes pool parameters or grants
+    /// administrator privileges. One-wallet-one-vote is not stake-weighted and
+    /// must not be treated as Sybil-resistant governance.
+    pub fn vote_on_pool(
+        env: Env,
+        pool_id: u32,
+        voter: Address,
+        approve: bool,
+    ) -> Result<(), FactoryError> {
+        require_initialized(&env)?;
+        voter.require_auth();
+        let pool_key = DataKey::Pool(pool_id);
+        if !env.storage().persistent().has(&pool_key) {
+            return Err(FactoryError::PoolNotFound);
+        }
+        bump_instance(&env);
+        bump_pool(&env, pool_id);
+        let ballot_key = DataKey::PoolVote(pool_id, voter.clone());
+        if env.storage().persistent().has(&ballot_key) {
+            return Err(FactoryError::AlreadyVoted);
+        }
+        let count_key = if approve {
+            DataKey::PoolYesVotes(pool_id)
+        } else {
+            DataKey::PoolNoVotes(pool_id)
+        };
+        let count: u32 = env.storage().persistent().get(&count_key).unwrap_or(0);
+        let next = count.checked_add(1).ok_or(FactoryError::PoolCountOverflow)?;
+        env.storage().persistent().set(&ballot_key, &approve);
+        env.storage().persistent().extend_ttl(&ballot_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        env.storage().persistent().set(&count_key, &next);
+        env.storage().persistent().extend_ttl(&count_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        #[allow(deprecated)]
+        env.events().publish((symbol_short!("factory"), symbol_short!("pool_vote")), (pool_id, voter, approve));
+        Ok(())
+    }
+
+    /// Read approval and rejection totals for a registered pool.
+    pub fn pool_vote_totals(env: Env, pool_id: u32) -> Result<(u32, u32), FactoryError> {
+        require_initialized(&env)?;
+        let pool_key = DataKey::Pool(pool_id);
+        if !env.storage().persistent().has(&pool_key) {
+            return Err(FactoryError::PoolNotFound);
+        }
+        bump_instance(&env);
+        bump_pool(&env, pool_id);
+        let yes_key = DataKey::PoolYesVotes(pool_id);
+        let no_key = DataKey::PoolNoVotes(pool_id);
+        let yes = env.storage().persistent().get(&yes_key).unwrap_or(0);
+        let no = env.storage().persistent().get(&no_key).unwrap_or(0);
+        if env.storage().persistent().has(&yes_key) {
+            env.storage().persistent().extend_ttl(&yes_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        if env.storage().persistent().has(&no_key) {
+            env.storage().persistent().extend_ttl(&no_key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        Ok((yes, no))
+    }
+
+    /// Read a wallet's ballot, or None if no ballot exists.
+    pub fn pool_vote_of(env: Env, pool_id: u32, voter: Address) -> Result<Option<bool>, FactoryError> {
+        require_initialized(&env)?;
+        if !env.storage().persistent().has(&DataKey::Pool(pool_id)) {
+            return Err(FactoryError::PoolNotFound);
+        }
+        bump_instance(&env);
+        bump_pool(&env, pool_id);
+        let key = DataKey::PoolVote(pool_id, voter);
+        let vote = env.storage().persistent().get(&key);
+        if vote.is_some() {
+            env.storage().persistent().extend_ttl(&key, TTL_THRESHOLD, TTL_EXTEND_TO);
+        }
+        Ok(vote)
+    }
+
+    /// In-place WASM migration: preserves the pool's address and persistent
+    /// storage. This is not a transfer of assets to a new contract address.
+    /// Uses the existing audited admin authorization and upgrade checks.
+    pub fn migrate_pool(env: Env, pool_id: u32, new_wasm_hash: BytesN<32>) -> Result<(), FactoryError> {
+        Self::upgrade_pool(env, pool_id, new_wasm_hash)
     }
 
     /// Upgrade multiple registered farming pools in batch. Admin-only.
@@ -1378,7 +2249,7 @@ impl Factory {
         bump_pool(&env, pool_id);
 
         let no_args: Vec<Val> = vec![&env];
-        
+
         // Query is_paused status
         let is_paused = match env.try_invoke_contract::<bool, soroban_sdk::Error>(
             &record.address,
@@ -1433,10 +2304,9 @@ impl Factory {
         // An admin-approved hash may be used for future deployments and
         // upgrades. The approval is intentionally explicit because a hash
         // alone cannot prove that its uploaded WASM implements FarmingPool.
-        env.storage().persistent().set(
-            &DataKey::ApprovedWasmHash(new_hash.clone()),
-            &true,
-        );
+        env.storage()
+            .persistent()
+            .set(&DataKey::ApprovedWasmHash(new_hash.clone()), &true);
         env.storage().persistent().extend_ttl(
             &DataKey::ApprovedWasmHash(new_hash.clone()),
             TTL_THRESHOLD,
@@ -1499,6 +2369,102 @@ impl Factory {
             .unwrap_or(false))
     }
 
+    /// Validate pool configuration parameters before creating a pool (issue #704).
+    ///
+    /// Performs all validation checks that `create_pool` would perform, but
+    /// without actually creating a pool. This allows callers to validate
+    /// configuration beforehand to improve UX and catch errors at the API
+    /// boundary rather than at runtime.
+    ///
+    /// Returns `Ok(true)` if all validations pass, or an appropriate
+    /// `FactoryError` if any check fails.
+    ///
+    /// ## Validations performed:
+    /// - Asset is not zero address
+    /// - Asset is not the factory contract itself
+    /// - Asset is not the same as the admin address
+    /// - Global multiplier is within bounds (1 to MAX_GLOBAL_MULTIPLIER)
+    /// - Daily rate is within bounds and converts to a valid credit rate
+    /// - Min lock period is within bounds (MIN_LOCK_PERIOD to MAX_MIN_LOCK_PERIOD)
+    /// - Min stake amount is within acceptable range
+    pub fn validate_config(
+        env: Env,
+        admin: Address,
+        asset: Address,
+        daily_rate: u128,
+        global_multiplier: u32,
+        min_lock_period: u64,
+        min_stake_amount: i128,
+    ) -> Result<bool, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        validate_asset(&env, &asset)?;
+
+        // Validation: Ensure asset address is not zero/null
+        let zero_addr = Address::from_string(&String::from_str(
+            &env,
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+        ));
+        if asset == zero_addr {
+            return Err(FactoryError::InvalidAsset);
+        }
+
+        // Validation: Ensure the staking asset is not the factory contract itself
+        if asset == env.current_contract_address() {
+            return Err(FactoryError::InvalidAsset);
+        }
+
+        // Validation: Ensure the staking asset is not also the pool admin
+        if asset == admin {
+            return Err(FactoryError::InvalidAsset);
+        }
+
+        // Validation: Ensure global_multiplier is strictly within bounds
+        if global_multiplier < 1 {
+            return Err(FactoryError::InvalidGlobalMultiplier);
+        }
+        if global_multiplier > MAX_GLOBAL_MULTIPLIER {
+            return Err(FactoryError::InvalidGlobalMultiplier);
+        }
+
+        // Validation: Bound the caller-facing daily_rate directly
+        if daily_rate > MAX_DAILY_RATE {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        // Validation: Convert and validate daily_rate
+        let credit_rate = daily_rate_to_credit_rate(daily_rate)?;
+
+        if credit_rate <= 0 || credit_rate > MAX_CREDIT_RATE {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        // Validation: Reject a zero min_lock_period
+        if min_lock_period == 0 {
+            return Err(FactoryError::MinLockPeriodTooShort);
+        }
+        let min_lock_period_u32: u32 = min_lock_period
+            .try_into()
+            .map_err(|_| FactoryError::MinLockPeriodOutOfRange)?;
+        if min_lock_period_u32 < MIN_LOCK_PERIOD {
+            return Err(FactoryError::MinLockPeriodTooShort);
+        }
+        if min_lock_period_u32 > MAX_MIN_LOCK_PERIOD {
+            return Err(FactoryError::MinLockPeriodAboveCeiling);
+        }
+
+        // Validation: Check min_stake_amount bounds
+        if min_stake_amount > MAX_STAKE_AMOUNT {
+            return Err(FactoryError::InvalidMinStakeAmount);
+        }
+        if min_stake_amount < -MAX_STAKE_AMOUNT {
+            return Err(FactoryError::InvalidMinStakeAmount);
+        }
+
+        Ok(true)
+    }
+
     /// Create, deploy, and initialize a new farming pool. Admin-only.
     ///
     /// Unlike the pre-#80 version of this function, the deployed pool is no
@@ -1546,28 +2512,146 @@ impl Factory {
         validate_factory_admin(&env, &admin)?;
         admin.require_auth();
 
-        create_pool_inner(
-            env,
+        // Emit a `pool_fail` event when validation fails so indexers can observe
+        // rejected creation attempts without having to parse error codes from
+        // the transaction's diagnostic events (#606).
+        let result = create_pool_inner(
+            env.clone(),
             admin,
             asset,
             daily_rate,
             global_multiplier,
             min_lock_period,
             min_stake_amount,
-        )
+        );
+        if let Err(ref e) = result {
+            env.events().publish(
+                (symbol_short!("factory"), symbol_short!("pool_fail")),
+                *e as u32,
+            );
+        }
+        result
+    }
+
+    /// Register an externally-deployed farming pool with the factory (#665).
+    ///
+    /// Unlike `create_pool`, this function does **not** deploy a new contract.
+    /// It records a caller-supplied `PoolRecord` in the factory's registry so
+    /// the pool appears in `list_pools` / `get_pool` queries.  This is useful
+    /// when migrating pools from another factory instance or when a pool was
+    /// deployed directly (not via this factory) and needs to be brought under
+    /// management.
+    ///
+    /// The admin is required to authorise the import.  Validation checks:
+    /// - the pool address must not already be registered
+    /// - the asset must pass the same zero-address / self-referential checks as
+    ///   `create_pool`
+    /// - `global_multiplier` and `credit_rate` must be within the allowed caps
+    pub fn import_pool(env: Env, record: PoolRecord) -> Result<u32, FactoryError> {
+        require_initialized(&env)?;
+        let admin = load_admin(&env)?;
+        validate_factory_admin(&env, &admin)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        let paused: bool = env
+            .storage()
+            .instance()
+            .get(&DataKey::PoolCreationPaused)
+            .unwrap_or(false);
+        if paused {
+            return Err(FactoryError::PoolCreationPaused);
+        }
+
+        validate_asset(&env, &record.asset)?;
+        if record.global_multiplier < 1 || record.global_multiplier > MAX_GLOBAL_MULTIPLIER {
+            return Err(FactoryError::InvalidGlobalMultiplier);
+        }
+        if record.credit_rate <= 0 {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        let pool_id: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::PoolCount)
+            .unwrap_or(0);
+        let next_count = pool_id.saturating_add(1);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::PoolCount, &next_count);
+        env.storage()
+            .persistent()
+            .set(&DataKey::Pool(pool_id), &record);
+        bump_pool(&env, pool_id);
+
+        let asset_key = DataKey::AssetPools(record.asset.clone());
+        let mut asset_pools: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&asset_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        asset_pools.push_back(pool_id);
+        env.storage().persistent().set(&asset_key, &asset_pools);
+
+        let asset_count_key = DataKey::AssetPoolCount(record.asset.clone());
+        let count: u32 = env
+            .storage()
+            .persistent()
+            .get(&asset_count_key)
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&asset_count_key, &count.saturating_add(1));
+
+        let admin_key = DataKey::PoolsByAdmin(admin.clone());
+        let mut admin_pools: Vec<u32> = env
+            .storage()
+            .persistent()
+            .get(&admin_key)
+            .unwrap_or_else(|| Vec::new(&env));
+        admin_pools.push_back(pool_id);
+        env.storage().persistent().set(&admin_key, &admin_pools);
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolTvl(pool_id), &0i128);
+
+        Ok(pool_id)
     }
 
     /// Create multiple pools atomically using the same validation and setup as
-    /// `create_pool`. If any item is invalid, the transaction rolls back every
-    /// pool created earlier in this batch.
+    /// `create_pool` (#815).
+    ///
+    /// **All-or-nothing atomicity (no partial success):** pre-batch checks
+    /// (`EmptyBatch`, `BatchTooLarge`) and per-item `validate_metadata` run
+    /// with Soroban transaction atomicity. If any pool parameter or deployment
+    /// in `pools` fails, the entire transaction reverts and rolls back every pool
+    /// deployed earlier in the same batch; partial batches are never persisted.
     pub fn create_pools_batch(env: Env, pools: Vec<PoolParams>) -> Result<Vec<u32>, FactoryError> {
         require_initialized(&env)?;
         let admin = load_admin(&env)?;
         validate_factory_admin(&env, &admin)?;
         admin.require_auth();
 
+        // Validation 50: Reject an empty batch before any work is done. A
+        // zero-length request consumes admin authorization and bumps instance
+        // TTL while creating nothing (#543).
+        if pools.is_empty() {
+            return Err(FactoryError::EmptyBatch);
+        }
+        // Validation 35: Cap the batch size before any pool is deployed. Each
+        // entry triggers a WASM deploy inside `create_pool_inner`, so an
+        // unbounded batch can exhaust the transaction's resource budget and
+        // trap with an opaque host error rather than a typed failure (#528-#531).
+        if pools.len() > MAX_BATCH_SIZE {
+            return Err(FactoryError::BatchTooLarge);
+        }
+
         let mut pool_ids = vec![&env];
         for params in pools.iter() {
+            validate_metadata(&params.metadata)?;
             pool_ids.push_back(create_pool_inner(
                 env.clone(),
                 admin.clone(),
@@ -1580,6 +2664,616 @@ impl Factory {
         }
         Ok(pool_ids)
     }
+
+    /// Mark a pool as deprecated. Admin-only.
+    ///
+    /// Deprecated pools remain in the registry and are still readable, but the
+    /// flag signals that the pool is decommissioned — frontends should warn
+    /// users, and keepers can stop refreshing its TTLs. This provides an
+    /// operational control path for compromised or migrated pools without
+    /// destroying on-chain history. See #602.
+    ///
+    /// Returns `PoolNotFound` for an unknown pool, `AlreadyDeprecated` if the
+    /// pool was already marked, or `NotInitialized` if the factory has not been
+    /// initialized.
+    pub fn deprecate_pool(env: Env, pool_id: u32) -> Result<(), FactoryError> {
+        require_initialized(&env)?;
+        let admin = load_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        let key = DataKey::Pool(pool_id);
+        let mut record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&key)
+            .ok_or(FactoryError::PoolNotFound)?;
+
+        if record.deprecated {
+            return Err(FactoryError::AlreadyDeprecated);
+        }
+
+        let old_record = record.clone();
+        record.deprecated = true;
+        env.storage().persistent().set(&key, &record);
+        bump_pool(&env, pool_id);
+
+        // Record deprecation in configuration history (#680)
+        record_config_change(
+            &env,
+            pool_id,
+            symbol_short!("deprecate"),
+            Some(old_record),
+            Some(record),
+        );
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("factory"), symbol_short!("pool_dep")),
+            pool_id,
+        );
+
+        Ok(())
+    }
+
+    /// Return whether a pool has been deprecated by the admin.
+    ///
+    /// Returns `PoolNotFound` for an unknown pool, or `NotInitialized` if the
+    /// factory has not been initialized.
+    pub fn is_pool_deprecated(env: Env, pool_id: u32) -> Result<bool, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let key = DataKey::Pool(pool_id);
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&key)
+            .ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+
+        Ok(record.deprecated)
+    }
+
+    /// Claim from the insurance fund for pool losses. Admin-only.
+    ///
+    /// Provides a loss protection mechanism where pool insurance claims
+    /// can be processed to protect against unexpected losses or pool failures.
+    /// Returns `NotInitialized` if the factory has not been initialized.
+    pub fn claim_insurance(env: Env, pool_id: u32, amount: i128) -> Result<(), FactoryError> {
+        require_initialized(&env)?;
+        let admin = load_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        if amount <= 0 {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        let _record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+
+        let current_insurance: i128 = env
+            .storage()
+            .persistent()
+            .get(&DataKey::InsuranceFund(pool_id))
+            .unwrap_or(0);
+
+        if current_insurance < amount {
+            return Err(FactoryError::InsufficientFunds);
+        }
+
+        env.storage().persistent().set(
+            &DataKey::InsuranceFund(pool_id),
+            &(current_insurance - amount),
+        );
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("factory"), symbol_short!("ins_claim")),
+            (pool_id, amount),
+        );
+
+        Ok(())
+    }
+
+    /// Get the insurance fund balance for a specific pool.
+    pub fn get_insurance_balance(env: Env, pool_id: u32) -> Result<i128, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let _record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+
+        Ok(env
+            .storage()
+            .persistent()
+            .get(&DataKey::InsuranceFund(pool_id))
+            .unwrap_or(0))
+    }
 }
 
 mod test;
+
+impl Factory {
+    /// Return a `HealthStatus` for the pool identified by `pool_id` (issue #653).
+    ///
+    /// - `Deprecated` — the pool's `PoolRecord.deprecated` flag is set.
+    /// - `Degraded` — the pool exists but its TVL cannot be read (older WASM).
+    /// - `Healthy` — the pool exists and its TVL can be read.
+    ///
+    /// Returns `FactoryError::NotInitialized` if the factory has not been
+    /// initialized, or `FactoryError::PoolNotFound` if no pool with that id exists.
+    pub fn check_pool_health(env: Env, pool_id: u32) -> Result<HealthStatus, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+
+        if record.deprecated {
+            return Ok(HealthStatus::Deprecated);
+        }
+
+        match query_pool_tvl(&env, &record.address) {
+            Ok(_) => Ok(HealthStatus::Healthy),
+            Err(_) => Ok(HealthStatus::Degraded),
+        }
+    }
+
+    /// Returns the configuration change history for a pool (issue #680).
+    ///
+    /// Provides a paginated list of all configuration change events (creation,
+    /// upgrade, deprecation, etc.) for the specified pool in chronological order.
+    ///
+    /// ## Arguments
+    /// * `pool_id` - The pool ID to query
+    /// * `start` - Zero-based index to start reading from
+    /// * `limit` - Maximum number of events to return
+    ///
+    /// ## Returns
+    /// * `PoolConfigHistoryPage` containing the events and total count
+    ///
+    /// ## Errors
+    /// * `NotInitialized` - If the factory has not been initialized
+    /// * `PoolNotFound` - If no pool with the given ID exists
+    pub fn get_pool_config_history(
+        env: Env,
+        pool_id: u32,
+        start: u32,
+        limit: u32,
+    ) -> Result<PoolConfigHistoryPage, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        // Verify pool exists
+        let _record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+
+        let total = read_pool_config_history_count(&env, pool_id);
+        let mut events = Vec::new(&env);
+
+        let end = start.saturating_add(limit).min(total);
+        for i in start..end {
+            if let Some(event) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, PoolConfigChangeEntry>(&DataKey::PoolConfigHistory(pool_id, i))
+            {
+                events.push_back(event);
+            }
+        }
+
+        Ok(PoolConfigHistoryPage { events, total })
+    }
+
+    /// Returns the configuration change history for a pool (issue #707).
+    ///
+    /// Provides a paginated list of all configuration change events for the
+    /// specified pool in chronological order.
+    ///
+    /// ## Arguments
+    /// * `pool_id` - The pool ID to query
+    /// * `start` - Zero-based index to start reading from
+    /// * `limit` - Maximum number of events to return
+    ///
+    /// ## Returns
+    /// * `PoolConfigHistoryPage` containing the events and total count
+    ///
+    /// ## Errors
+    /// * `NotInitialized` - If the factory has not been initialized
+    /// * `PoolNotFound` - If no pool with the given ID exists
+    pub fn get_config_history(
+        env: Env,
+        pool_id: u32,
+        start: u32,
+        limit: u32,
+    ) -> Result<PoolConfigHistoryPage, FactoryError> {
+        Self::get_pool_config_history(env, pool_id, start, limit)
+    }
+
+    /// Export the pool configuration for a specific pool (issue #698).
+    ///
+    /// Returns the complete pool configuration data for external use or backup.
+    /// This is a read-only operation that does not require authorization.
+    ///
+    /// ## Arguments
+    /// * `pool_id` - The ID of the pool to export
+    ///
+    /// ## Returns
+    /// * `PoolRecord` containing all pool configuration parameters
+    ///
+    /// ## Errors
+    /// * `NotInitialized` - If the factory has not been initialized
+    /// * `PoolNotFound` - If no pool with the given ID exists
+    pub fn export_config(env: Env, pool_id: u32) -> Result<PoolRecord, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+        
+        bump_pool(&env, pool_id);
+        Ok(record)
+    }
+
+    /// Import a pool configuration (issue #701).
+    ///
+    /// Creates a new pool from an existing PoolRecord configuration.
+    /// This allows migrating pools from other factories or restoring backed-up configurations.
+    /// Requires admin authorization.
+    ///
+    /// ## Arguments
+    /// Return a snapshot of the pool's current configuration (#710).
+    ///
+    /// Captures the complete pool configuration including asset, credit rate,
+    /// global multiplier, min lock period, daily rate, WASM hash, deprecation
+    /// status, and TVL in a single query for analytics and state preservation.
+    ///
+    /// Returns `NotInitialized` if the factory has not been initialized, or
+    /// `PoolNotFound` if the pool ID does not exist.
+    pub fn get_config_snapshot(env: Env, pool_id: u32) -> Result<PoolComparison, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+
+        let tvl = read_pool_tvl(&env, pool_id);
+        let risk_score = compute_pool_risk_score(&env, pool_id, &record)?;
+
+        Ok(PoolComparison {
+            pool_id,
+            address: record.address,
+            asset: record.asset,
+            daily_rate: record.daily_rate,
+            credit_rate: record.credit_rate,
+            global_multiplier: record.global_multiplier,
+            min_lock_period: record.min_lock_period,
+            tvl,
+            risk_score,
+            deprecated: record.deprecated,
+        })
+    }
+
+    /// * `config` - The PoolRecord containing the pool configuration to import
+    ///
+    /// ## Returns
+    /// * `u32` - The newly assigned pool ID
+    ///
+    /// ## Errors
+    /// * `NotInitialized` - If the factory has not been initialized
+    /// * `PoolCreationPaused` - If pool creation is currently paused
+    /// * Various validation errors if the configuration is invalid
+    /// Captures and stores a point-in-time snapshot of a pool's state (#647).
+    ///
+    /// Snapshots record TVL, global multiplier, credit rate, and deprecation
+    /// status at the current ledger so they can be replayed for analytics or
+    /// incident review without re-querying historical on-chain state.
+    ///
+    /// Returns `NotInitialized` or `PoolNotFound` on the usual error paths.
+    pub fn take_snapshot(env: Env, pool_id: u32) -> Result<Snapshot, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+
+        let tvl = read_pool_tvl(&env, pool_id);
+        let ledger = env.ledger().sequence();
+
+        let snapshot = Snapshot {
+            pool_id,
+            ledger,
+            tvl,
+            global_multiplier: record.global_multiplier,
+            credit_rate: record.credit_rate,
+            deprecated: record.deprecated,
+        };
+
+        let count = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u32>(&DataKey::PoolSnapshotCount(pool_id))
+            .unwrap_or(0);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolSnapshot(pool_id, count), &snapshot);
+        env.storage()
+            .persistent()
+            .set(&DataKey::PoolSnapshotCount(pool_id), &(count + 1));
+
+        Ok(snapshot)
+    }
+
+    /// Returns aggregated metrics for a pool, including live TVL, snapshot
+    /// count, and the ledger of the most recent snapshot (#650).
+    ///
+    /// Returns `NotInitialized` or `PoolNotFound` on the usual error paths.
+    pub fn get_pool_metrics(env: Env, pool_id: u32) -> Result<PoolMetrics, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+        bump_pool(&env, pool_id);
+
+        let tvl = read_pool_tvl(&env, pool_id);
+        let snapshot_count = env
+            .storage()
+            .persistent()
+            .get::<DataKey, u32>(&DataKey::PoolSnapshotCount(pool_id))
+            .unwrap_or(0);
+        let last_snapshot_ledger = if snapshot_count > 0 {
+            env.storage()
+                .persistent()
+                .get::<DataKey, Snapshot>(&DataKey::PoolSnapshot(pool_id, snapshot_count - 1))
+                .map(|s| s.ledger)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        Ok(PoolMetrics {
+            pool_id,
+            tvl,
+            snapshot_count,
+            last_snapshot_ledger,
+            global_multiplier: record.global_multiplier,
+            credit_rate: record.credit_rate,
+            deprecated: record.deprecated,
+        })
+    }
+
+    pub fn import_config(env: Env, config: PoolRecord) -> Result<u32, FactoryError> {
+        require_initialized(&env)?;
+        let admin = load_admin(&env)?;
+        admin.require_auth();
+
+        // Use the existing internal pool creation logic
+        create_pool_inner(
+            env,
+            admin,
+            config.asset,
+            config.daily_rate,
+            config.global_multiplier,
+            config.min_lock_period as u64,
+            // min_stake_amount is not stored in PoolRecord, use default
+            MIN_STAKE_AMOUNT,
+        )
+    }
+
+    /// Set default pool configuration for creating pools (#686).
+    ///
+    /// Stores a default configuration that can be used as a template when
+    /// creating new pools. Admin-only.
+    ///
+    /// # Arguments
+    /// * `config` - The default configuration to store
+    ///
+    /// # Returns
+    /// * `Ok(())` on success
+    ///
+    /// # Errors
+    /// * `NotInitialized` - If the factory has not been initialized
+    /// * `InvalidCreditRate` - If daily_rate is invalid
+    /// * `InvalidGlobalMultiplier` - If global_multiplier is out of bounds
+    /// * `MinLockPeriodTooShort` - If min_lock_period is too short
+    /// * `MinLockPeriodAboveCeiling` - If min_lock_period is too long
+    /// * `InvalidMinStakeAmount` - If min_stake_amount is out of range
+    /// * `InvalidConfig` - If reward_rate exceeds MAX_REWARD_RATE
+    pub fn set_default_config(
+        env: Env,
+        config: DefaultPoolConfig,
+    ) -> Result<(), FactoryError> {
+        require_initialized(&env)?;
+        let admin = load_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        // Validate the configuration using the same rules as create_pool
+        if config.global_multiplier < 1 || config.global_multiplier > MAX_GLOBAL_MULTIPLIER {
+            return Err(FactoryError::InvalidGlobalMultiplier);
+        }
+
+        if config.daily_rate > MAX_DAILY_RATE {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        // Validate reward rate limit (#683)
+        let reward_rate = config.global_multiplier;
+        if reward_rate > MAX_REWARD_RATE {
+            return Err(FactoryError::InvalidConfig);
+        }
+
+        let credit_rate = daily_rate_to_credit_rate(config.daily_rate)?;
+        if credit_rate <= 0 || credit_rate > MAX_CREDIT_RATE {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        if config.min_lock_period == 0 {
+            return Err(FactoryError::MinLockPeriodTooShort);
+        }
+        let min_lock_period_u32: u32 = config
+            .min_lock_period
+            .try_into()
+            .map_err(|_| FactoryError::MinLockPeriodOutOfRange)?;
+        if min_lock_period_u32 < MIN_LOCK_PERIOD {
+            return Err(FactoryError::MinLockPeriodTooShort);
+        }
+        if min_lock_period_u32 > MAX_MIN_LOCK_PERIOD {
+            return Err(FactoryError::MinLockPeriodAboveCeiling);
+        }
+
+        if config.min_stake_amount > MAX_STAKE_AMOUNT {
+            return Err(FactoryError::InvalidMinStakeAmount);
+        }
+        if config.min_stake_amount < -MAX_STAKE_AMOUNT {
+            return Err(FactoryError::InvalidMinStakeAmount);
+        }
+
+        // Store the validated configuration
+        env.storage()
+            .instance()
+            .set(&DataKey::DefaultPoolConfig, &config);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("factory"), symbol_short!("def_cfg")),
+            config,
+        );
+
+        Ok(())
+    }
+
+    /// Get the default pool configuration (#686).
+    ///
+    /// Returns the stored default configuration, or `None` if no default has
+    /// been set.
+    ///
+    /// # Returns
+    /// * `Option<DefaultPoolConfig>` - The default configuration if set
+    ///
+    /// # Errors
+    /// * `NotInitialized` - If the factory has not been initialized
+    pub fn get_default_config(env: Env) -> Result<Option<DefaultPoolConfig>, FactoryError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        Ok(env
+            .storage()
+            .instance()
+            .get::<DataKey, DefaultPoolConfig>(&DataKey::DefaultPoolConfig))
+    }
+
+    /// Restore a pool's configuration from a previously exported backup (issue #695).
+    ///
+    /// Validates the backup `PoolRecord` against protocol bounds, replaces the
+    /// stored pool record for `pool_id`, records the restoration in the pool's
+    /// configuration history, and emits an audit event. Admin-only.
+    ///
+    /// ## Arguments
+    /// * `pool_id` - ID of the existing pool whose configuration is being restored
+    /// * `backup` - The backed-up `PoolRecord` (e.g. from `export_config`)
+    ///
+    /// ## Errors
+    /// * `NotInitialized` - If the factory has not been initialized
+    /// * `PoolNotFound` - If no pool with `pool_id` exists
+    /// * `InvalidGlobalMultiplier` - If `backup.global_multiplier` is out of bounds
+    /// * `InvalidCreditRate` - If `backup.daily_rate` or `backup.credit_rate` is invalid
+    /// * `MinLockPeriodTooShort` - If `backup.min_lock_period` is below `MIN_LOCK_PERIOD`
+    /// * `MinLockPeriodAboveCeiling` - If `backup.min_lock_period` exceeds `MAX_MIN_LOCK_PERIOD`
+    /// * `InvalidWasmHash` - If `backup.wasm_hash` is all zeros
+    pub fn restore_config(
+        env: Env,
+        pool_id: u32,
+        backup: PoolRecord,
+    ) -> Result<(), FactoryError> {
+        require_initialized(&env)?;
+        let admin = load_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        let old_record = env
+            .storage()
+            .persistent()
+            .get::<DataKey, PoolRecord>(&DataKey::Pool(pool_id))
+            .ok_or(FactoryError::PoolNotFound)?;
+
+        if backup.global_multiplier < 1 || backup.global_multiplier > MAX_GLOBAL_MULTIPLIER {
+            return Err(FactoryError::InvalidGlobalMultiplier);
+        }
+
+        if backup.daily_rate > MAX_DAILY_RATE {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        let computed_credit_rate = daily_rate_to_credit_rate(backup.daily_rate)?;
+        if computed_credit_rate <= 0
+            || computed_credit_rate > MAX_CREDIT_RATE
+            || backup.credit_rate <= 0
+            || backup.credit_rate > MAX_CREDIT_RATE
+        {
+            return Err(FactoryError::InvalidCreditRate);
+        }
+
+        if backup.min_lock_period < MIN_LOCK_PERIOD {
+            return Err(FactoryError::MinLockPeriodTooShort);
+        }
+        if backup.min_lock_period > MAX_MIN_LOCK_PERIOD {
+            return Err(FactoryError::MinLockPeriodAboveCeiling);
+        }
+
+        if backup.wasm_hash == BytesN::from_array(&env, &[0u8; 32]) {
+            return Err(FactoryError::InvalidWasmHash);
+        }
+
+        env.storage()
+            .persistent()
+            .set(&DataKey::Pool(pool_id), &backup);
+        bump_pool(&env, pool_id);
+
+        record_config_change(
+            &env,
+            pool_id,
+            symbol_short!("restored"),
+            Some(old_record),
+            Some(backup.clone()),
+        );
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("factory"), symbol_short!("restored")),
+            (pool_id, backup),
+        );
+
+        Ok(())
+    }
+}

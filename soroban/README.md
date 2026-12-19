@@ -14,7 +14,20 @@ On-chain logic for SmartDrop targets **[Soroban](https://soroban.stellar.org/)**
 - Rust + `soroban-sdk` for contract code
 - Deploy to **Futurenet** or **Testnet**, then set `NEXT_PUBLIC_FACTORY_CONTRACT_ID` and `NEXT_PUBLIC_SOROBAN_RPC_URL` in the Next.js app
 
-Contract sources are not checked in yet; add a `contracts/` Rust crate here when you scaffold with `stellar contract init` and wire the front end to `invoke` / simulation responses.
+Contract sources live in [`contracts/`](./contracts/), organized as a Cargo
+workspace.
+
+## Run one contract's tests
+
+From the `soroban/` workspace directory, pass the contract's Cargo package
+name to `cargo test -p`:
+
+```bash
+cargo test -p vesting-wallet
+```
+
+Other package names include `factory` and `farming-pool`. To run all workspace
+contract tests, use `cargo test --workspace`.
 
 ## Standalone vesting-wallet deployment
 
@@ -24,3 +37,9 @@ so the first valid initializer permanently controls the resulting schedule.
 Deployment tooling must batch deployment and initialization in one atomic
 Stellar transaction. Do not expose an uninitialized wallet between those
 operations or submit them as separate transactions.
+
+## Batch pool creation (`create_pools_batch`)
+
+`Factory::create_pools_batch` provides strict **all-or-nothing** semantics (#815):
+- Empty (`EmptyBatch`) and oversized (`BatchTooLarge`, `> MAX_BATCH_SIZE`) inputs fail before any deployment occurs.
+- Every entry in `pools` runs full validation and deployment inside a single Soroban invocation, so any invalid entry or deployment failure rolls back all earlier pools created in the same call with zero partial state persisted.

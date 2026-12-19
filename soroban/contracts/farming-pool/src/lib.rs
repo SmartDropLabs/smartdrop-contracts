@@ -6,18 +6,24 @@ mod mock_fee_token;
 #[cfg(test)]
 mod mock_reentrant_token;
 mod types;
+mod whitelist_limits;
 
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, Executable, Vec,
 };
-pub use types::{PoolError, PoolInfo, UserSummary};
 use types::{
     AdminActionEvent, AdminActionHistoryPage, BankedCreditTotals, BoostConfig, BoostEvent,
-    BoostHistoryPage, CreditRateEvent, CreditRateHistoryPage, DataKey, GlobalMultiplierEvent,
-    GlobalMultiplierHistoryPage, ListWhitelistedResponse, Position, StakeEvent,
-    StakeHistoryPage,
-    UserStake, WhitelistEvent, WhitelistHistoryPage, UserActivity, TierInfo, DistributionEvent, DistributionHistoryPage, PoolAnalytics,
+    BoostHistoryPage, CreditRateEvent, CreditRateHistoryPage, DataKey, DistributionEvent,
+    DistributionHistoryPage, GlobalMultiplierEvent, GlobalMultiplierHistoryPage,
+    LeaderboardEntry, ListWhitelistedResponse, MultiplierAuditEntry, MultiplierAuditPage,
+    PoolAnalytics, Position, StakeEvent, StakeHistoryPage, TierInfo, UserActivity, UserStake,
+    WhitelistEvent, WhitelistHistoryPage,
 };
+pub use types::{
+    MultiplierBreakdown, MultiplierData, MultiplierOptimization, PoolError, PoolInfo,
+    Transparency, UserSummary,
+};
+pub use whitelist_limits::MAX_WHITELIST_BATCH_SIZE;
 
 // Expose compiled WASM bytes so sibling crates (e.g. `factory`) can upload the
 // real farming-pool contract in their integration tests via:
@@ -269,7 +275,9 @@ fn add_total_staked(env: &Env, amount: i128) {
         .get::<DataKey, i128>(&DataKey::TotalStaked)
         .unwrap_or(0);
     let new_total = total.checked_add(amount).expect("total stake overflow");
-    env.storage().instance().set(&DataKey::TotalStaked, &new_total);
+    env.storage()
+        .instance()
+        .set(&DataKey::TotalStaked, &new_total);
     update_peak_total_staked(env, new_total);
 }
 
@@ -283,6 +291,13 @@ fn subtract_total_staked(env: &Env, amount: i128) {
         &DataKey::TotalStaked,
         &total.checked_sub(amount).expect("total stake underflow"),
     );
+}
+
+fn read_total_locked(env: &Env) -> i128 {
+    env.storage()
+        .instance()
+        .get(&DataKey::TotalLocked)
+        .unwrap_or(0)
 }
 
 fn add_total_locked(env: &Env, amount: i128) {
@@ -422,6 +437,7 @@ fn read_user_activity_count(env: &Env, user: &Address) -> u32 {
 
 // ── Feature 2: Performance Tier System ───────────────────────────────────────
 
+#[allow(dead_code)]
 fn get_user_tier(env: &Env, user: &Address) -> u32 {
     let key = DataKey::UserTier(user.clone());
     let tier: u32 = env.storage().persistent().get(&key).unwrap_or(0);
@@ -448,7 +464,11 @@ fn get_user_tier_points(env: &Env, user: &Address) -> i128 {
 
 fn add_user_tier_points(env: &Env, user: &Address, points: i128) {
     let key = DataKey::UserTierPoints(user.clone());
-    let current = env.storage().persistent().get::<DataKey, i128>(&key).unwrap_or(0);
+    let current = env
+        .storage()
+        .persistent()
+        .get::<DataKey, i128>(&key)
+        .unwrap_or(0);
     env.storage().persistent().set(&key, &(current + points));
     bump_user(env, &key);
 }
@@ -459,7 +479,7 @@ fn calculate_user_tier(points: i128, lock_ledgers: u32) -> u32 {
         (p, l) if p >= 10000 && l >= 2000000 => 3, // platinum: 10k+ points, 2M+ ledgers
         (p, l) if p >= 5000 && l >= 1000000 => 2,  // gold: 5k+ points, 1M+ ledgers
         (p, l) if p >= 1000 && l >= 500000 => 1,   // silver: 1k+ points, 500k+ ledgers
-        _ => 0,                                      // bronze: default
+        _ => 0,                                    // bronze: default
     }
 }
 
@@ -493,7 +513,9 @@ fn add_total_distributed_rewards(env: &Env, amount: i128) {
         .unwrap_or(0);
     env.storage().instance().set(
         &DataKey::TotalDistributedRewards,
-        &total.checked_add(amount).expect("reward distribution overflow"),
+        &total
+            .checked_add(amount)
+            .expect("reward distribution overflow"),
     );
 }
 
@@ -523,6 +545,7 @@ fn increment_unique_user_count(env: &Env) {
         .set(&DataKey::UniqueUserCount, &(count + 1));
 }
 
+#[allow(dead_code)]
 fn decrement_unique_user_count(env: &Env) {
     let count: u32 = env
         .storage()
@@ -825,9 +848,7 @@ fn get_staked_users_list(env: &Env) -> Vec<Address> {
 }
 
 fn set_staked_users_list(env: &Env, users: &Vec<Address>) {
-    env.storage()
-        .instance()
-        .set(&DataKey::StakedUsers, users);
+    env.storage().instance().set(&DataKey::StakedUsers, users);
 }
 
 fn get_locked_users_list(env: &Env) -> Vec<Address> {
@@ -838,9 +859,7 @@ fn get_locked_users_list(env: &Env) -> Vec<Address> {
 }
 
 fn set_locked_users_list(env: &Env, users: &Vec<Address>) {
-    env.storage()
-        .instance()
-        .set(&DataKey::LockedUsers, users);
+    env.storage().instance().set(&DataKey::LockedUsers, users);
 }
 
 // ── History recording helpers ────────────────────────────────────────────────
@@ -923,6 +942,29 @@ fn record_admin_action(env: &Env, action: soroban_sdk::Symbol, admin: &Address) 
         .set(&DataKey::AdminActionCount, &(count + 1));
 }
 
+fn read_multiplier_audit_count(env: &Env, user: &Address) -> u32 {
+    env.storage()
+        .persistent()
+        .get(&DataKey::MultiplierAuditCount(user.clone()))
+        .unwrap_or(0)
+}
+
+fn record_multiplier_change(env: &Env, user: &Address, old_multiplier: u32, new_multiplier: u32) {
+    let count = read_multiplier_audit_count(env, user);
+    let entry = MultiplierAuditEntry {
+        user: user.clone(),
+        old_multiplier,
+        new_multiplier,
+        ledger: env.ledger().sequence(),
+    };
+    env.storage()
+        .persistent()
+        .set(&DataKey::MultiplierAuditHistory(user.clone(), count), &entry);
+    env.storage()
+        .persistent()
+        .set(&DataKey::MultiplierAuditCount(user.clone()), &(count + 1));
+}
+
 // ── #310 — Credit rate history ────────────────────────────────────────────────
 
 fn record_credit_rate_change(env: &Env, old_rate: i128, new_rate: i128) {
@@ -987,20 +1029,52 @@ fn compute_total_stake(amount: i128, allocation_pct: u32, multiplier: u32) -> i1
     amount * (100 - alloc + alloc * mult) / 100
 }
 
+/// Stake-size reward multiplier in percent, as specified by #616.
+///
+/// This is deliberately separate from the point-based `TierInfo.reward_multiplier`
+/// (basis points, #555): large stakes earn 1.5x/2x credits here regardless of
+/// the user's performance tier. Thresholds are strictly greater-than so the
+/// boundary amounts themselves stay in the lower band.
+fn get_tier_multiplier(stake_amount: i128) -> u32 {
+    if stake_amount > 1_000_000 {
+        200
+    } else if stake_amount > 100_000 {
+        150
+    } else {
+        100
+    }
+}
+
+/// The next stake-size band above `stake_amount` as
+/// `(tier_multiplier_pct, extra_stake_needed)`, or `None` in the top band.
+/// Mirrors the strictly-greater-than thresholds of `get_tier_multiplier`.
+fn next_tier_step(stake_amount: i128) -> Option<(u32, i128)> {
+    if stake_amount > 1_000_000 {
+        None
+    } else if stake_amount > 100_000 {
+        Some((200, 1_000_001 - stake_amount))
+    } else {
+        Some((150, 100_001 - stake_amount))
+    }
+}
+
 fn compute_credits(
     amount: i128,
     allocation_pct: u32,
     multiplier: u32,
     credit_rate: i128,
     ledgers_elapsed: u32,
-) -> i128 {
-    compute_total_stake(amount, allocation_pct, multiplier)
+) -> Result<i128, PoolError> {
+    let base = compute_total_stake(amount, allocation_pct, multiplier)
         .checked_mul(credit_rate)
         .and_then(|t| t.checked_mul(ledgers_elapsed as i128))
-        .expect("credits arithmetic overflow")
+        .ok_or(PoolError::InvalidCreditRate)?;
+    base.checked_mul(get_tier_multiplier(amount) as i128)
+        .ok_or(PoolError::InvalidCreditRate)
+        .map(|result| result / 100)
 }
 
-fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: u32) -> i128 {
+fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: u32) -> Result<i128, PoolError> {
     let allocation_pct = get_user_boost(env, user).unwrap_or(0);
     let current_multiplier = read_global_multiplier(env);
     let change_ledger = read_global_multiplier_change_ledger(env);
@@ -1023,19 +1097,21 @@ fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: 
         .saturating_sub(change_ledger)
         .min(elapsed_since_start.saturating_sub(pre_change_elapsed));
 
-    compute_credits(
+    let pre_credits = compute_credits(
         stake.amount,
         allocation_pct,
         stake.multiplier,
         stake.credit_rate,
         pre_change_elapsed,
-    ) + compute_credits(
+    )?;
+    let post_credits = compute_credits(
         stake.amount,
         allocation_pct,
         current_multiplier,
         stake.credit_rate,
         post_change_elapsed,
-    )
+    )?;
+    Ok(pre_credits + post_credits)
 }
 
 /// Snapshot the user's current credit accrual and adopt the latest global
@@ -1068,7 +1144,7 @@ fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: 
 /// Emits `(symbol_short!("pool"), symbol_short!("chkpt"))` when accrued > 0.
 fn checkpoint(env: &Env, user: &Address, stake: &mut UserStake) {
     let current = env.ledger().sequence();
-    let accrued = compute_stake_accrual(env, user, stake, current);
+    let accrued = compute_stake_accrual(env, user, stake, current).unwrap_or(0);
     stake.credits_banked += accrued;
     add_total_credits(env, accrued);
     add_total_distributed_credits(env, accrued);
@@ -1078,7 +1154,15 @@ fn checkpoint(env: &Env, user: &Address, stake: &mut UserStake) {
     }
     stake.start_ledger = current;
     stake.credit_rate = read_credit_rate(env);
-    stake.multiplier = read_global_multiplier(env);
+    
+    let old_multiplier = stake.multiplier;
+    let new_multiplier = read_global_multiplier(env);
+    stake.multiplier = new_multiplier;
+    
+    // Record multiplier change for audit (#679)
+    if old_multiplier != new_multiplier {
+        record_multiplier_change(env, user, old_multiplier, new_multiplier);
+    }
 
     if accrued > 0 {
         #[allow(deprecated)]
@@ -1092,7 +1176,7 @@ fn checkpoint(env: &Env, user: &Address, stake: &mut UserStake) {
 fn checkpoint_position(env: &Env, user: &Address, position: &mut Position) {
     let current = env.ledger().sequence();
     let elapsed = current.saturating_sub(position.checkpoint_ledger);
-    let delta = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
+    let delta = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed).unwrap_or(0);
     position.total_credits += delta;
     add_total_credits(env, delta);
     add_total_distributed_credits(env, delta);
@@ -1139,6 +1223,11 @@ impl FarmingPool {
         }
         if credit_rate <= 0 || credit_rate > MAX_CREDIT_RATE {
             return Err(PoolError::InvalidCreditRate);
+        }
+        // Same ceiling `set_min_lock_period` enforces; without it a pool could be
+        // deployed with a lock period the admin setter would refuse.
+        if min_lock_period > MAX_LOCK_PERIOD {
+            return Err(PoolError::InvalidLockPeriod);
         }
         let min_stake = if min_stake_amount <= 0 {
             1i128
@@ -1207,14 +1296,31 @@ impl FarmingPool {
     /// Proposing the current admin cancels any pending handoff. A new proposal
     /// also overwrites an existing pending handoff.
     /// Emits `("pool", "adm_prop")` with `(current_admin, proposed_admin)`.
+    /// Overwriting or cancelling an existing handoff also emits
+    /// `("pool", "adm_cnl")` with `(current_admin, cancelled_admin)`.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), PoolError> {
         let current = get_admin(&env)?;
         current.require_auth();
         bump_instance(&env);
 
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
         if new_admin == current {
             env.storage().instance().remove(&DataKey::PendingAdmin);
+            if let Some(cancelled_admin) = pending {
+                env.events().publish(
+                    (symbol_short!("pool"), symbol_short!("adm_cnl")),
+                    (current.clone(), cancelled_admin),
+                );
+            }
         } else {
+            if let Some(cancelled_admin) = pending {
+                if cancelled_admin != new_admin {
+                    env.events().publish(
+                        (symbol_short!("pool"), symbol_short!("adm_cnl")),
+                        (current.clone(), cancelled_admin),
+                    );
+                }
+            }
             env.storage()
                 .instance()
                 .set(&DataKey::PendingAdmin, &new_admin);
@@ -1448,6 +1554,27 @@ impl FarmingPool {
             return Err(PoolError::ExceedsMaxStake);
         }
 
+        // Same pre-write guards as `stake`: pool-wide totals must not overflow
+        // (`add_total_staked` / `add_total_locked` would trap via `expect`), and
+        // the caller must be funded. Both are decided before any write or
+        // cross-contract call.
+        read_total_staked(&env)
+            .checked_add(amount)
+            .ok_or(PoolError::ExceedsMaxStake)?;
+        read_total_locked(&env)
+            .checked_add(amount)
+            .ok_or(PoolError::ExceedsMaxStake)?;
+
+        let stake_token = get_stake_token(&env)?;
+        let token_client = token::TokenClient::new(&env, &stake_token);
+        let caller_balance = match token_client.try_balance(&user) {
+            Ok(Ok(balance)) => balance,
+            _ => return Err(PoolError::InvalidStakeToken),
+        };
+        if caller_balance < amount {
+            return Err(PoolError::InsufficientBalance);
+        }
+
         bump_instance(&env);
 
         let was_staked = is_user_staked(&env, &user);
@@ -1455,7 +1582,7 @@ impl FarmingPool {
         let mut position = if let Some(mut existing) = get_position(&env, &user) {
             checkpoint_position(&env, &user, &mut existing);
             existing.amount += amount;
-            
+
             // Issue #376: Update lock_ledger to current ledger for additional deposits
             // This ensures the lock period is based on the most recent deposit, not the original
             existing.lock_ledger = current;
@@ -1491,16 +1618,18 @@ impl FarmingPool {
         increment_lock_count(&env);
         add_total_staked(&env, amount);
         add_total_locked(&env, amount);
+        add_total_deposits(&env, amount);
 
-        let stake_token = get_stake_token(&env)?;
-        // Issue #363: Soroban SDK's token::Client::transfer returns () on success
-        // and panics on failure, so no explicit validation is needed. The panic
-        // will revert the entire transaction, rolling back the position update above.
-        token::TokenClient::new(&env, &stake_token).transfer(
-            &user,
-            env.current_contract_address(),
-            &amount,
-        );
+        // Verify the pool actually received the full amount, as `stake` does. A
+        // fee-on-transfer or under-delivering token would otherwise leave the
+        // locked position backed by less than its recorded amount. Returning an
+        // error reverts the whole invocation, including the position write above.
+        let pool_before = token_client.balance(&env.current_contract_address());
+        token_client.transfer(&user, env.current_contract_address(), &amount);
+        let pool_after = token_client.balance(&env.current_contract_address());
+        if pool_after.checked_sub(pool_before).unwrap_or(0) < amount {
+            return Err(PoolError::TransferAmountMismatch);
+        }
 
         env.events().publish(
             (symbol_short!("pool"), symbol_short!("locked")),
@@ -1510,11 +1639,18 @@ impl FarmingPool {
         record_stake_event(&env, &user, symbol_short!("lock"), amount);
         record_user_activity(&env, &user);
         increment_user_activity_count(&env, &user);
-        add_user_tier_points(&env, &user, (amount / 1000000) + (read_min_lock_period(&env) as i128 / 100000));
+        add_user_tier_points(
+            &env,
+            &user,
+            (amount / 1000000) + (read_min_lock_period(&env) as i128 / 100000),
+        );
 
         Ok(())
     }
 
+    /// Unlocks staked assets and emits `(user, amount, credits_earned,
+    /// total_credits)` (#842). `credits_earned` is the accrued delta of the
+    /// user's position; `total_credits` matches `total_credits_earned(user)`.
     pub fn unlock_assets(env: Env, user: Address, amount: i128) -> Result<(), PoolError> {
         user.require_auth();
         require_initialized(&env)?;
@@ -1596,21 +1732,127 @@ impl FarmingPool {
             return Ok(0);
         };
 
-        let elapsed = env
-            .ledger()
-            .sequence()
-            .saturating_sub(position.checkpoint_ledger);
-        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
-        Ok(position.total_credits + accrued)
+        let current_ledger = env.ledger().sequence();
+        let elapsed = current_ledger.saturating_sub(position.checkpoint_ledger);
+        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)?;
+
+        // Apply a 50% lock bonus when the position is still within its lock
+        // period (#607). This aligns the display credit value with the economic
+        // incentive for locking: a user who locks earns more credits per ledger
+        // than one who has already unlocked their position.
+        let is_locked = current_ledger < position.unlock_ledger;
+        let total_raw = position.total_credits + accrued;
+        let total = if is_locked {
+            total_raw + total_raw / 2
+        } else {
+            total_raw
+        };
+        Ok(total)
     }
 
     /// Return current accrued credits for a user's time-locked `Position`.
     ///
-    /// Alias for `calculate_credits` providing explicit system-specific naming.
+    /// Alias for `calculate_credits` with explicit naming for the `Position`
+    /// system. For flexible `UserStake` credits use `get_stake_credits`; for
+    /// credits combined across both systems use `get_credits`.
     pub fn get_position_credits(env: Env, user: Address) -> Result<i128, PoolError> {
         Self::calculate_credits(env, user)
     }
 
+    /// Return a detailed breakdown of how `user`'s reward multiplier is
+    /// composed (#640).
+    ///
+    /// Useful for dashboards that want to show users exactly why their
+    /// effective stake differs from their raw stake amount without having to
+    /// replicate the pool's arithmetic client-side.
+    pub fn get_multiplier_breakdown(
+        env: Env,
+        user: Address,
+    ) -> Result<MultiplierBreakdown, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let allocation_pct = get_user_boost(&env, &user).unwrap_or(0);
+        let global_multiplier = read_global_multiplier(&env);
+
+        let (stake_amount, credit_rate, banked_credits) = match get_user_stake(&env, &user) {
+            Some(stake) => (stake.amount, stake.credit_rate, stake.credits_banked),
+            None => match get_position(&env, &user) {
+                Some(pos) => (pos.amount, pos.credit_rate, pos.total_credits),
+                None => (0i128, read_credit_rate(&env), 0i128),
+            },
+        };
+
+        let effective_stake = compute_total_stake(stake_amount, allocation_pct, global_multiplier);
+
+        Ok(MultiplierBreakdown {
+            stake_amount,
+            allocation_pct,
+            global_multiplier,
+            effective_stake,
+            credit_rate,
+            banked_credits,
+        })
+    }
+
+    /// Export everything that determines `user`'s reward multiplier as one
+    /// portable record (#697).
+    ///
+    /// Read-only and permissionless, like `get_multiplier_breakdown`: it
+    /// exposes no state that is not already readable through the getters, and
+    /// it never writes. A user with no stake or position exports their defaults
+    /// (zero stake, current global multiplier) rather than an error, so tooling
+    /// can export every address uniformly.
+    pub fn export_multiplier(env: Env, user: Address) -> Result<MultiplierData, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let allocation_pct = get_user_boost(&env, &user).unwrap_or(0);
+        let global_multiplier = read_global_multiplier(&env);
+
+        let (stake_amount, credit_rate, banked_credits, stake_multiplier, has_active_stake) =
+            match get_user_stake(&env, &user) {
+                Some(stake) => (
+                    stake.amount,
+                    stake.credit_rate,
+                    stake.credits_banked,
+                    stake.multiplier,
+                    true,
+                ),
+                None => match get_position(&env, &user) {
+                    Some(pos) => (
+                        pos.amount,
+                        pos.credit_rate,
+                        pos.total_credits,
+                        global_multiplier,
+                        true,
+                    ),
+                    None => (0i128, read_credit_rate(&env), 0i128, global_multiplier, false),
+                },
+            };
+
+        Ok(MultiplierData {
+            user,
+            schema_version: read_schema_version(&env),
+            exported_at_ledger: env.ledger().sequence(),
+            global_multiplier,
+            stake_multiplier,
+            allocation_pct,
+            tier_multiplier_pct: get_tier_multiplier(stake_amount),
+            stake_amount,
+            effective_stake: compute_total_stake(stake_amount, allocation_pct, global_multiplier),
+            credit_rate,
+            banked_credits,
+            has_active_stake,
+        })
+    }
+
+    /// Return the current view of a user's active time-locked `Position`,
+    /// including credits accrued through the current ledger.
+    ///
+    /// This returns the position record, not a `UserStake`; use `get_stake`
+    /// for the flexible staking system. For a scalar position credit balance
+    /// use `get_position_credits`, or `get_credits` for both systems combined.
     pub fn get_user_position(env: Env, user: Address) -> Result<Option<Position>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -1619,7 +1861,7 @@ impl FarmingPool {
         };
         let current = env.ledger().sequence();
         let elapsed = current.saturating_sub(position.checkpoint_ledger);
-        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
+        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)?;
         position.total_credits += accrued;
         position.checkpoint_ledger = current;
         position.credit_rate = read_credit_rate(&env);
@@ -1901,10 +2143,8 @@ impl FarmingPool {
         env.storage()
             .instance()
             .set(&DataKey::WhitelistEnabled, &true);
-        env.events().publish(
-            (symbol_short!("pool"), symbol_short!("wl_en")),
-            (),
-        );
+        env.events()
+            .publish((symbol_short!("pool"), symbol_short!("wl_en")), ());
         Ok(())
     }
 
@@ -1917,10 +2157,8 @@ impl FarmingPool {
         env.storage()
             .instance()
             .set(&DataKey::WhitelistEnabled, &false);
-        env.events().publish(
-            (symbol_short!("pool"), symbol_short!("wl_dis")),
-            (),
-        );
+        env.events()
+            .publish((symbol_short!("pool"), symbol_short!("wl_dis")), ());
         Ok(())
     }
 
@@ -2004,11 +2242,12 @@ impl FarmingPool {
         Ok(ListWhitelistedResponse { users: page, total })
     }
 
-    /// Admin: batch add multiple `users` to the whitelist. Capped at 50 addresses per call. Admin must authorise.
+    /// Admin: batch add multiple `users` to the whitelist. Capped at
+    /// `MAX_WHITELIST_BATCH_SIZE` addresses per call. Admin must authorise.
     pub fn batch_add_to_whitelist(env: Env, users: Vec<Address>) -> Result<(), PoolError> {
         require_initialized(&env)?;
         get_admin(&env)?.require_auth();
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         bump_instance(&env);
@@ -2027,7 +2266,8 @@ impl FarmingPool {
         Ok(())
     }
 
-    /// Admin: batch remove multiple `users` from the whitelist. Capped at 50 addresses per call. Admin must authorise.
+    /// Admin: batch remove multiple `users` from the whitelist. Capped at
+    /// `MAX_WHITELIST_BATCH_SIZE` addresses per call. Admin must authorise.
     ///
     /// Mirrors `batch_add_to_whitelist` so admins who need to revoke many
     /// users do not have to issue one `remove_from_whitelist` call per user,
@@ -2035,7 +2275,7 @@ impl FarmingPool {
     pub fn batch_remove_from_whitelist(env: Env, users: Vec<Address>) -> Result<(), PoolError> {
         require_initialized(&env)?;
         get_admin(&env)?.require_auth();
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         bump_instance(&env);
@@ -2134,6 +2374,16 @@ impl FarmingPool {
         // a missing token config fails without touching the position. See #450, #451.
         let stake_token = get_stake_token(&env)?;
         let token_client = token::TokenClient::new(&env, &stake_token);
+        // Validate that the stake token implements the SEP-41 interface before
+        // any state mutation. A non-standard token address that doesn't answer
+        // `symbol` is rejected here with a typed error rather than trapping
+        // mid-invocation. This prevents non-standard tokens from being accepted
+        // into the pool where they could cause transfer failures or stuck funds.
+        // See #603.
+        match token_client.try_symbol() {
+            Ok(Ok(_)) => {}
+            _ => return Err(PoolError::InvalidStakeToken),
+        }
         // Validate funding before mutating the position.  Token transfers trap
         // when the caller is underfunded, but checking explicitly keeps the
         // contract API deterministic and avoids relying on token-specific trap
@@ -2308,16 +2558,23 @@ impl FarmingPool {
         Ok(credits)
     }
 
-    /// Admin sets a user's boost allocation (0-100%). Requires an active
+    /// Admin sets a user's boost allocation (`1-100%`). Requires an active
     /// flexible `UserStake` for `user` (#285): boosting an address with no
     /// stake is rejected with `NoActiveStake` instead of storing an inert
     /// allocation. A time-locked `Position` alone does not satisfy this —
-    /// boost only accrues via the `UserStake` path. Set to 0 to clear boost.
+    /// boost only accrues via the `UserStake` path.
+    ///
+    /// Validation errors (#817):
+    /// * `ZeroAllocation` if `allocation_pct == 0`
+    /// * `InvalidAllocation` if `allocation_pct > 100`
     pub fn set_boost(env: Env, user: Address, allocation_pct: u32) -> Result<(), PoolError> {
         require_initialized(&env)?;
         require_staking_not_paused(&env)?;
         get_admin(&env)?.require_auth();
-        if allocation_pct == 0 || allocation_pct > 100 {
+        if allocation_pct == 0 {
+            return Err(PoolError::ZeroAllocation);
+        }
+        if allocation_pct > 100 {
             return Err(PoolError::InvalidAllocation);
         }
         bump_instance(&env);
@@ -2390,8 +2647,100 @@ impl FarmingPool {
         Ok(read_total_credits(&env))
     }
 
+    /// Re-base one staker onto the current global multiplier and credit rate (#688).
+    ///
+    /// A `UserStake` keeps a snapshot of the global multiplier and credit rate,
+    /// refreshed only when that user next calls `stake`, `unstake` or has their
+    /// boost set (see `checkpoint`). Until then `get_boost_config` keeps
+    /// reporting the old multiplier, and accrual only accounts for the *latest*
+    /// multiplier change: if the multiplier changed twice since the user's last
+    /// checkpoint, the interval between the two changes is credited at the stale
+    /// snapshot instead of the multiplier that was live then.
+    ///
+    /// This runs the same `checkpoint` the user's next interaction would, without
+    /// the user having to act. Credits accrued so far are settled under the old
+    /// snapshot and banked, then the stake adopts the current multiplier and
+    /// credit rate for future accrual. The user's total credits at the moment of
+    /// the call are unchanged. Run it for a user *before* a further multiplier
+    /// change to stop the drift from compounding; it cannot recover credits
+    /// already mis-attributed by earlier changes.
+    ///
+    /// - Admin only. Allowed while the pool is paused: it moves no funds.
+    /// - Idempotent: a stake that is already current is left untouched and emits
+    ///   nothing, so keepers can call it blindly.
+    /// - `NoActiveStake` if `user` has no flexible `UserStake` (a time-locked
+    ///   `Position` has no multiplier snapshot to migrate).
+    ///
+    /// Emits `(boost, mult_mig)` with `(user, old_multiplier, new_multiplier,
+    /// credits_banked)`.
+    pub fn migrate_multiplier(env: Env, user: Address) -> Result<(), PoolError> {
+        require_initialized(&env)?;
+        let admin = get_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        let mut stake = get_user_stake(&env, &user).ok_or(PoolError::NoActiveStake)?;
+        let old_multiplier = stake.multiplier;
+        let new_multiplier = read_global_multiplier(&env);
+        if old_multiplier == new_multiplier && stake.credit_rate == read_credit_rate(&env) {
+            return Ok(());
+        }
+
+        checkpoint(&env, &user, &mut stake);
+        set_user_stake(&env, &user, &stake);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("boost"), symbol_short!("mult_mig")),
+            (user.clone(), old_multiplier, new_multiplier, stake.credits_banked),
+        );
+        record_admin_action(&env, symbol_short!("mult_mig"), &admin);
+        Ok(())
+    }
+
     /// Set the global credit multiplier. Rejects 0 and anything above
     /// `MAX_GLOBAL_MULTIPLIER` — see #89 for the overflow-safety derivation.
+    /// Revert the global multiplier to its previous value (#664).
+    ///
+    /// Reads the last entry in `GlobalMultiplierHistory`, validates that the
+    /// stored `new_multiplier` is what is currently live, and re-applies the
+    /// stored `old_multiplier` via the same code path as `set_global_multiplier`.
+    ///
+    /// Returns `PoolError::NoMultiplierHistory` if there is no history entry to
+    /// roll back to, or `PoolError::MultiplierRollbackConflict` if the current
+    /// multiplier differs from the last recorded `new_multiplier` (which would
+    /// indicate a concurrent change that must be resolved manually).
+    pub fn rollback_multiplier(env: Env) -> Result<(), PoolError> {
+        require_initialized(&env)?;
+        let admin = get_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        let count: u32 = env
+            .storage()
+            .instance()
+            .get(&DataKey::GlobalMultiplierEventCount)
+            .unwrap_or(0);
+        if count == 0 {
+            return Err(PoolError::NoMultiplierHistory);
+        }
+        let last_idx = count - 1;
+        let event: GlobalMultiplierEvent = env
+            .storage()
+            .persistent()
+            .get(&DataKey::GlobalMultiplierHistory(last_idx))
+            .ok_or(PoolError::NoMultiplierHistory)?;
+
+        let current = read_global_multiplier(&env);
+        if current != event.new_multiplier {
+            return Err(PoolError::MultiplierRollbackConflict);
+        }
+
+        // Apply the rollback through the standard setter to keep history
+        // consistent and re-emit the multiplier change event.
+        Self::set_global_multiplier(env, event.old_multiplier)
+    }
+
     pub fn set_global_multiplier(env: Env, multiplier: u32) -> Result<(), PoolError> {
         require_initialized(&env)?;
         let admin = get_admin(&env)?;
@@ -2422,6 +2771,66 @@ impl FarmingPool {
         record_admin_action(&env, symbol_short!("mult"), &admin);
 
         Ok(())
+    }
+
+    /// Set the default reward multiplier for new users (#685).
+    ///
+    /// Stores a default multiplier value that can be applied to users when they
+    /// first stake. This provides flexibility for pool operators to configure
+    /// default multipliers without hardcoding them. Admin-only.
+    ///
+    /// # Arguments
+    /// * `multiplier` - The default multiplier value (must be between 1 and MAX_GLOBAL_MULTIPLIER)
+    ///
+    /// # Returns
+    /// * `Ok(())` on success
+    ///
+    /// # Errors
+    /// * `NotInitialized` - If the pool has not been initialized
+    /// * `InvalidGlobalMultiplier` - If multiplier is out of bounds (< 1 or > MAX_GLOBAL_MULTIPLIER)
+    pub fn set_default_multiplier(env: Env, multiplier: u32) -> Result<(), PoolError> {
+        require_initialized(&env)?;
+        let admin = get_admin(&env)?;
+        admin.require_auth();
+        
+        if !(1..=MAX_GLOBAL_MULTIPLIER).contains(&multiplier) {
+            return Err(PoolError::InvalidGlobalMultiplier);
+        }
+        bump_instance(&env);
+
+        env.storage()
+            .instance()
+            .set(&DataKey::DefaultMultiplier, &multiplier);
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("pool"), symbol_short!("def_mult")),
+            multiplier,
+        );
+
+        record_admin_action(&env, symbol_short!("def_mult"), &admin);
+
+        Ok(())
+    }
+
+    /// Get the default reward multiplier (#685).
+    ///
+    /// Returns the stored default multiplier value, or `None` if no default
+    /// has been set.
+    ///
+    /// # Returns
+    /// * `Option<u32>` - The default multiplier if set, None otherwise
+    ///
+    /// # Errors
+    /// * `NotInitialized` - If the pool has not been initialized
+    pub fn get_default_multiplier(env: Env) -> Result<Option<u32>, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        Ok(env
+            .storage()
+            .instance()
+            .get::<DataKey, u32>(&DataKey::DefaultMultiplier))
     }
 
     /// Set the credit accrual rate. Rejects non-positive values and anything
@@ -2476,7 +2885,8 @@ impl FarmingPool {
             for user in locked_users.iter() {
                 if let Some(position) = get_position(&env, &user) {
                     let required_unlock = position.lock_ledger.saturating_add(new_period);
-                    if position.unlock_ledger < required_unlock && current_ledger < required_unlock {
+                    if position.unlock_ledger < required_unlock && current_ledger < required_unlock
+                    {
                         return Err(PoolError::NoActivePosition);
                     }
                 }
@@ -2533,7 +2943,10 @@ impl FarmingPool {
 
     /// Return current accrued credits specifically for a user's `UserStake` (boost/continuous staking system).
     ///
-    /// Includes both live accrual for the active stake and banked stake credits from previous withdrawals.
+    /// Includes live accrual for the active `UserStake` and its checkpointed
+    /// credits. For the time-locked `Position` system use
+    /// `get_position_credits`; for a detailed stake record use `get_stake`,
+    /// and for credits across both systems use `get_credits`.
     pub fn get_stake_credits(env: Env, user: Address) -> Result<i128, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -2541,8 +2954,9 @@ impl FarmingPool {
 
         let stake_credits = get_user_stake(&env, &user)
             .map(|stake| {
-                stake.credits_banked
-                    + compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                    .map(|accrual| stake.credits_banked + accrual)
+                    .unwrap_or(stake.credits_banked)
             })
             .unwrap_or(0);
 
@@ -2565,15 +2979,17 @@ impl FarmingPool {
                     .ledger()
                     .sequence()
                     .saturating_sub(position.checkpoint_ledger);
-                let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
-                position.total_credits + accrued
+                compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)
+                    .map(|accrued| position.total_credits + accrued)
+                    .unwrap_or(position.total_credits)
             })
             .unwrap_or(0);
 
         let stake_credits = get_user_stake(&env, &user)
             .map(|stake| {
-                stake.credits_banked
-                    + compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                    .map(|accrual| stake.credits_banked + accrual)
+                    .unwrap_or(stake.credits_banked)
             })
             .unwrap_or(0);
 
@@ -2628,8 +3044,8 @@ impl FarmingPool {
     /// This total covers only the flexible/boost staking system (`UserStake`).
     /// A user who also holds a locked `Position`, or who has credits carried
     /// over from a prior `emergency_withdraw`, has additional balances not
-    /// reflected here — use `get_credits` for the fully merged total across
-    /// all systems.
+    /// reflected here — use `get_user_position` / `get_position_credits` for
+    /// the position system or `get_credits` for the fully merged total.
     pub fn get_stake(env: Env, user: Address) -> Result<Option<UserStake>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -2637,7 +3053,8 @@ impl FarmingPool {
             return Ok(None);
         };
         let current = env.ledger().sequence();
-        stake.credits_banked += compute_stake_accrual(&env, &user, &stake, current);
+        let accrued = compute_stake_accrual(&env, &user, &stake, current)?;
+        stake.credits_banked += accrued;
         stake.start_ledger = current;
         stake.credit_rate = read_credit_rate(&env);
         stake.multiplier = read_global_multiplier(&env);
@@ -2744,9 +3161,7 @@ impl FarmingPool {
         require_initialized(&env)?;
         bump_instance(&env);
 
-        let staked_amount = get_user_stake(&env, &user)
-            .map(|s| s.amount)
-            .unwrap_or(0);
+        let staked_amount = get_user_stake(&env, &user).map(|s| s.amount).unwrap_or(0);
 
         let (locked_amount, unlock_ledger) = get_position(&env, &user)
             .map(|p| (p.amount, p.unlock_ledger))
@@ -2756,6 +3171,18 @@ impl FarmingPool {
         let boost_allocation = get_user_boost(&env, &user).unwrap_or(0);
         let is_whitelisted = is_user_whitelisted(&env, &user);
 
+        // Amount `withdraw_credits` would currently pay out: the banked
+        // balance plus accrual since the last checkpoint on an active
+        // flexible stake. No active stake means nothing is withdrawable yet,
+        // even if the user holds historical banked credits (#778).
+        let pending_withdrawable_credits = get_user_stake(&env, &user)
+            .map(|stake| {
+                compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                    .map(|accrual| stake.credits_banked + accrual)
+                    .unwrap_or(stake.credits_banked)
+            })
+            .unwrap_or(0);
+
         Ok(UserSummary {
             staked_amount,
             locked_amount,
@@ -2763,6 +3190,7 @@ impl FarmingPool {
             boost_allocation,
             is_whitelisted,
             unlock_ledger,
+            pending_withdrawable_credits,
         })
     }
 
@@ -2924,8 +3352,14 @@ impl FarmingPool {
         let mut count = 0u32;
         while index < all.len() && count < limit {
             page.push_back(all.get(index).unwrap());
-            index += 1;
-            count += 1;
+            index = match index.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
+            count = match count.checked_add(1) {
+                Some(next) => next,
+                None => break,
+            };
         }
 
         Ok(page)
@@ -2994,9 +3428,14 @@ impl FarmingPool {
     /// `start`: zero-based index of the first position to return.
     /// `limit`: maximum number of positions to return per call.
     ///
-    /// Returns a vector of `(Address, Position)` tuples. Call repeatedly with
-    /// increasing `start` until the returned vector is empty or has fewer than
-    /// `limit` elements to retrieve all positions.
+    /// Returns a vector of `(Address, Position)` tuples in **first-lock
+    /// insertion order** (the order users were added to `DataKey::LockedUsers`).
+    /// Topping up an existing position preserves its original index, and
+    /// full unlock/exit removes the user while keeping the relative order of
+    /// all remaining locked entries stable (#816).
+    ///
+    /// Call repeatedly with increasing `start` until the returned vector is
+    /// empty or has fewer than `limit` elements to retrieve all positions.
     ///
     /// This is useful for TVL calculations, analytics, and protocol health
     /// monitoring where off-chain systems need to iterate all stakers.
@@ -3029,8 +3468,14 @@ impl FarmingPool {
 
     /// Return a paginated list of whitelist history events.
     ///
-    /// `offset`: zero-based index of the first event to return.
-    /// `limit`: maximum number of events to return per call.
+    /// `offset`: zero-based index, in insertion order, of the first event to
+    /// return; events older than the cursor are skipped.
+    /// `limit`: maximum number of events to return in this call; fewer are
+    /// returned once the end of the history is reached.
+    ///
+    /// Returns a `WhitelistHistoryPage` containing the requested page and the
+    /// total number of recorded events. Call repeatedly with increasing
+    /// `offset` until `offset >= total` to retrieve the full history.
     pub fn get_whitelist_history(
         env: Env,
         offset: u32,
@@ -3215,6 +3660,17 @@ impl FarmingPool {
     ///
     /// `offset`: zero-based index of the first event to return.
     /// `limit`: maximum number of events to return per call.
+    /// Return the enforced multiplier range as (min, max) (#646).
+    ///
+    /// `set_global_multiplier` already validates against `MAX_GLOBAL_MULTIPLIER`
+    /// (= 1 000) with a minimum of 1.  Exposing the limits here lets dashboards
+    /// and SDK clients display the bounds to users without hard-coding them.
+    pub fn get_multiplier_limits(env: Env) -> Result<(u32, u32), PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        Ok((1u32, MAX_GLOBAL_MULTIPLIER))
+    }
+
     pub fn get_global_multiplier_history(
         env: Env,
         offset: u32,
@@ -3289,10 +3745,10 @@ impl FarmingPool {
 
         let tier_level = calculate_user_tier(tier_points, position_ledgers);
         let reward_multiplier = match tier_level {
-            3 => 2000,  // platinum: 2.0x
-            2 => 1500,  // gold: 1.5x
-            1 => 1250,  // silver: 1.25x
-            _ => 1000,  // bronze: 1.0x
+            3 => 2000, // platinum: 2.0x
+            2 => 1500, // gold: 1.5x
+            1 => 1250, // silver: 1.25x
+            _ => 1000, // bronze: 1.0x
         };
 
         Ok(TierInfo {
@@ -3300,6 +3756,22 @@ impl FarmingPool {
             tier_points,
             reward_multiplier,
         })
+    }
+
+    /// Return the stake-size reward multiplier in percent for `stake_amount` (#616).
+    ///
+    /// `100` (1.0x) at or below 100_000, `150` (1.5x) above 100_000 up to
+    /// 1_000_000, and `200` (2.0x) above 1_000_000. This multiplier is applied
+    /// to all credit accrual. It is distinct from the basis-point
+    /// `TierInfo.reward_multiplier` reported by `get_user_tier_info`, which is
+    /// driven by earned tier points rather than stake size.
+    pub fn get_tier_multiplier(env: Env, stake_amount: i128) -> Result<u32, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        if stake_amount < 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+        Ok(get_tier_multiplier(stake_amount))
     }
 
     /// Award tier points to a user (admin-only).
@@ -3350,7 +3822,7 @@ impl FarmingPool {
         let admin = get_admin(&env)?;
         admin.require_auth();
 
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         if reward_per_user <= 0 {
@@ -3367,25 +3839,25 @@ impl FarmingPool {
             add_total_credits(&env, reward_per_user);
             add_total_banked_credits(&env, reward_per_user);
             let key = DataKey::BankedCredits(user.clone());
-            let mut totals: BankedCreditTotals = env
-                .storage()
-                .persistent()
-                .get(&key)
-                .unwrap_or(BankedCreditTotals {
-                    position_credits: 0,
-                    stake_credits: 0,
-                });
+            let mut totals: BankedCreditTotals =
+                env.storage()
+                    .persistent()
+                    .get(&key)
+                    .unwrap_or(BankedCreditTotals {
+                        position_credits: 0,
+                        stake_credits: 0,
+                    });
             totals.stake_credits += reward_per_user;
             set_banked_credits(&env, &user, totals);
         }
 
         add_total_distributed_rewards(&env, total_distributed);
-        record_distribution_event(&env, users.len() as u32, total_distributed, &admin);
+        record_distribution_event(&env, users.len(), total_distributed, &admin);
 
         #[allow(deprecated)]
         env.events().publish(
             (symbol_short!("pool"), symbol_short!("bulk_rwd")),
-            (users.len() as u32, total_distributed),
+            (users.len(), total_distributed),
         );
 
         Ok(())
@@ -3400,6 +3872,49 @@ impl FarmingPool {
             .instance()
             .get(&DataKey::TotalDistributedRewards)
             .unwrap_or(0))
+    }
+
+    /// Return a snapshot of the user's current reward multiplier state (#709).
+    ///
+    /// Captures the user's global multiplier, stake multiplier, allocation percentage,
+    /// tier multiplier, stake amount, effective stake, credit rate, and banked credits
+    /// all in one call for analytics and state preservation.
+    ///
+    /// Returns the same `MultiplierData` struct as `export_multiplier`, which includes
+    /// the complete snapshot of multiplier-related state at the query ledger.
+    ///
+    /// Returns `NotInitialized` if the pool has not been initialized.
+    pub fn get_multiplier_snapshot(env: Env, user: Address) -> Result<MultiplierData, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        // Reuse the existing export_multiplier logic which already captures
+        // the full multiplier snapshot
+        Self::export_multiplier(env, user)
+    }
+
+    /// Compare reward multipliers for two users (#712).
+    ///
+    /// Returns a comparison structure containing both users' multiplier snapshots,
+    /// allowing easy comparison of their current multiplier states, allocation percentages,
+    /// and effective stakes in a single query.
+    ///
+    /// Useful for dashboards, analytics, and migration tooling that need to compare
+    /// multiplier allocations across multiple users.
+    ///
+    /// Returns `NotInitialized` if the pool has not been initialized.
+    pub fn compare_multipliers(
+        env: Env,
+        user_a: Address,
+        user_b: Address,
+    ) -> Result<(MultiplierData, MultiplierData), PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let snapshot_a = Self::export_multiplier(env.clone(), user_a)?;
+        let snapshot_b = Self::export_multiplier(env, user_b)?;
+
+        Ok((snapshot_a, snapshot_b))
     }
 
     // ── Feature 4: Extended Pool Analytics (Issue #557) ────────────────────
@@ -3561,6 +4076,559 @@ impl FarmingPool {
 
         Ok(read_global_multiplier_change_ledger(&env))
     }
+
+    /// Validate that `multiplier` is an acceptable global multiplier value (#661).
+    ///
+    /// Returns `Ok(true)` when the value is in [1, MAX_GLOBAL_MULTIPLIER].
+    /// Returns `Err(PoolError::InvalidGlobalMultiplier)` otherwise.
+    /// Useful for client-side pre-validation before calling `set_global_multiplier`.
+    pub fn validate_multiplier(env: Env, multiplier: u32) -> Result<bool, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        if !(1..=MAX_GLOBAL_MULTIPLIER).contains(&multiplier) {
+            return Err(PoolError::InvalidGlobalMultiplier);
+        }
+        Ok(true)
+    }
+
+    /// Simulate the credits a user would earn over `ledgers` with `new_multiplier` (#655).
+    ///
+    /// Returns the projected credit amount using the current user position and
+    /// credit rate but with `new_multiplier` substituted for the live global
+    /// multiplier, so an admin can preview the impact of a multiplier change
+    /// before applying it.
+    pub fn simulate_multiplier(
+        env: Env,
+        user: Address,
+        new_multiplier: u32,
+        ledgers: u32,
+    ) -> Result<i128, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        if !(1..=MAX_GLOBAL_MULTIPLIER).contains(&new_multiplier) {
+            return Err(PoolError::InvalidGlobalMultiplier);
+        }
+
+        let allocation_pct = get_user_boost(&env, &user).unwrap_or(0);
+
+        let (stake_amount, credit_rate) = match get_user_stake(&env, &user) {
+            Some(stake) => (stake.amount, stake.credit_rate),
+            None => match get_position(&env, &user) {
+                Some(pos) => (pos.amount, pos.credit_rate),
+                None => return Ok(0),
+            },
+        };
+
+        compute_credits(
+            stake_amount,
+            allocation_pct,
+            new_multiplier,
+            credit_rate,
+            ledgers,
+        )
+    }
+
+    /// Suggest how `user` could raise their reward multiplier.
+    ///
+    /// Read-only and permissionless, like `get_multiplier_breakdown`. Reports
+    /// three levers and the per-ledger accrual each would unlock:
+    ///
+    /// - **Boost allocation**: at a live global multiplier above 1x, a 100%
+    ///   allocation maximises the effective stake. Only flexible stakes are
+    ///   boost-eligible.
+    /// - **Stale snapshot**: a stake whose multiplier or credit rate snapshot
+    ///   lags the live values is flagged via `needs_migration`.
+    /// - **Stake-size tier**: the extra stake that reaches the next band.
+    ///
+    /// A user with no stake or position gets an all-zero result (with the next
+    /// tier computed from a zero stake) rather than an error, so dashboards can
+    /// query any address uniformly.
+    pub fn get_multiplier_optimization(
+        env: Env,
+        user: Address,
+    ) -> Result<MultiplierOptimization, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let global_multiplier = read_global_multiplier(&env);
+        let live_credit_rate = read_credit_rate(&env);
+        let allocation_pct = get_user_boost(&env, &user).unwrap_or(0);
+
+        let (
+            has_active_stake,
+            boost_eligible,
+            stake_amount,
+            stake_multiplier,
+            needs_migration,
+            current_credits_per_ledger,
+        ) = match get_user_stake(&env, &user) {
+            Some(stake) => {
+                let credits = compute_credits(
+                    stake.amount,
+                    allocation_pct,
+                    stake.multiplier,
+                    stake.credit_rate,
+                    1,
+                ).unwrap_or(0);
+                (
+                    true,
+                    true,
+                    stake.amount,
+                    stake.multiplier,
+                    stake.multiplier != global_multiplier || stake.credit_rate != live_credit_rate,
+                    credits,
+                )
+            },
+            None => match get_position(&env, &user) {
+                Some(pos) => (
+                    true,
+                    false,
+                    pos.amount,
+                    global_multiplier,
+                    false,
+                    // Bounded by MAX_STAKE_AMOUNT * MAX_CREDIT_RATE, far
+                    // below i128::MAX; saturate rather than panic regardless.
+                    pos.amount.saturating_mul(pos.credit_rate),
+                ),
+                None => (false, false, 0i128, global_multiplier, false, 0i128),
+            },
+        };
+
+        let optimal_allocation_pct = if !boost_eligible {
+            0
+        } else if global_multiplier > 1 {
+            100
+        } else {
+            allocation_pct
+        };
+
+        let optimal_credits_per_ledger = if boost_eligible {
+            compute_credits(
+                stake_amount,
+                optimal_allocation_pct,
+                global_multiplier,
+                live_credit_rate,
+                1,
+            ).unwrap_or(0)
+        } else {
+            current_credits_per_ledger
+        };
+
+        let tier_multiplier_pct = get_tier_multiplier(stake_amount);
+        let (next_tier_multiplier_pct, additional_stake_for_next_tier) =
+            next_tier_step(stake_amount).unwrap_or((tier_multiplier_pct, 0));
+
+        Ok(MultiplierOptimization {
+            user,
+            has_active_stake,
+            boost_eligible,
+            stake_amount,
+            allocation_pct,
+            optimal_allocation_pct,
+            global_multiplier,
+            stake_multiplier,
+            needs_migration,
+            tier_multiplier_pct,
+            next_tier_multiplier_pct,
+            additional_stake_for_next_tier,
+            current_credits_per_ledger,
+            optimal_credits_per_ledger,
+        })
+    }
+
+    // ── Feature improvements: #578, #579 ───────────────────────────────────
+
+    /// Return the net token flow into the pool: total deposits minus total withdrawals (Issue #578).
+    ///
+    /// A positive value means more tokens have entered the pool than left it.
+    /// A negative value (returned as a signed i128) indicates net outflow.
+    /// Useful for dashboards tracking whether the pool is growing or shrinking
+    /// over its lifetime without requiring two separate calls.
+    pub fn get_net_pool_flow(env: Env) -> Result<i128, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let deposits = read_total_deposits(&env);
+        let withdrawals = read_total_withdrawals(&env);
+        Ok(deposits.saturating_sub(withdrawals))
+    }
+
+    /// Return the total number of state-changing user operations performed on this pool (Issue #579).
+    ///
+    /// Combines lock operations (`lock_count`), unstake operations (`unstake_count`),
+    /// and boost configuration changes (`boost_count`) into a single activity counter.
+    /// This gives a quick measure of overall pool engagement without enumerating
+    /// each operation type separately.
+    pub fn get_total_operations(env: Env) -> Result<u32, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let locks = read_lock_count(&env);
+        let unstakes = read_unstake_count(&env);
+        let boosts = read_boost_count(&env);
+        Ok(locks.saturating_add(unstakes).saturating_add(boosts))
+    }
+
+    /// Automatically distribute accumulated rewards to all stakers. Permissionless.
+    ///
+    /// Distributes pending rewards to all active stakers in the pool based on their
+    /// accumulated credits. This provides automated reward distribution for pool
+    /// efficiency without manual intervention. Returns the total amount distributed.
+    pub fn auto_distribute(env: Env) -> Result<i128, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let mut total_distributed: i128 = 0;
+        let staked_users = get_staked_users_list(&env);
+
+        for user in staked_users.iter() {
+            if let Some(mut stake) = get_user_stake(&env, &user) {
+                let banked_before = stake.credits_banked;
+                checkpoint(&env, &user, &mut stake);
+                let newly_banked = stake.credits_banked.saturating_sub(banked_before);
+                if newly_banked > 0 {
+                    set_user_stake(&env, &user, &stake);
+                    total_distributed = total_distributed.saturating_add(newly_banked);
+                }
+            }
+        }
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("pool"), symbol_short!("auto_dist")),
+            total_distributed,
+        );
+
+        Ok(total_distributed)
+    }
+
+    /// Get top stakers leaderboard. Returns up to `limit` highest stakers.
+    ///
+    /// Returns a leaderboard of the top stakers ranked by total stake balance.
+    /// Limited to prevent unbounded iteration. Each entry includes the staker's
+    /// address, their stake balance, and their rank on the leaderboard.
+    pub fn get_leaderboard(env: Env, limit: u32) -> Result<Vec<LeaderboardEntry>, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let capped_limit = if limit == 0 { 10 } else { limit.min(100) };
+        let staked_users = get_staked_users_list(&env);
+        let mut leaderboard: Vec<(Address, i128)> = Vec::new(&env);
+
+        for user in staked_users.iter() {
+            if let Some(stake) = get_user_stake(&env, &user) {
+                if stake.amount > 0 {
+                    let mut insert_at = leaderboard.len();
+                    for (index, (_, amount)) in leaderboard.iter().enumerate() {
+                        if stake.amount > amount {
+                            insert_at = index as u32;
+                            break;
+                        }
+                    }
+                    leaderboard.insert(insert_at, (user, stake.amount));
+                }
+            }
+        }
+
+        let mut result: Vec<LeaderboardEntry> = Vec::new(&env);
+        for (index, (staker, balance)) in leaderboard.iter().enumerate() {
+            if index as u32 >= capped_limit {
+                break;
+            }
+            result.push_back(LeaderboardEntry {
+                staker,
+                stake_balance: balance,
+                rank: (index as u32) + 1,
+            });
+        }
+
+        Ok(result)
+    }
 }
 
 mod test;
+
+impl FarmingPool {
+    /// Compound a user's accrued position credits back into their stake (#610).
+    ///
+    /// Reads the caller's current accrued credits via `calculate_credits`,
+    /// banks them onto the position's `total_credits` (checkpointing the
+    /// position to the current ledger), and emits a `compound` event so
+    /// off-chain indexers can observe the operation.
+    ///
+    /// This function does **not** convert credits to tokens — credits are a
+    /// protocol-internal reward unit. It simply re-checkpoints the position so
+    /// future `calculate_credits` calls start from a clean baseline with the
+    /// accrued credits already counted, preventing integer-overflow drift on
+    /// long-running positions.
+    ///
+    /// Returns the total credits after compounding.
+    pub fn compound(env: Env, user: Address) -> Result<i128, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+        user.require_auth();
+
+        let Some(mut position) = get_position(&env, &user) else {
+            return Err(PoolError::NoActivePosition);
+        };
+
+        let current_ledger = env.ledger().sequence();
+        let elapsed = current_ledger.saturating_sub(position.checkpoint_ledger);
+        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)?;
+
+        // Bank accrued credits and reset checkpoint.
+        position.total_credits = position.total_credits.saturating_add(accrued);
+        position.checkpoint_ledger = current_ledger;
+        set_position(&env, &user, &position);
+
+        env.events().publish(
+            (symbol_short!("pool"), symbol_short!("compound")),
+            (user, position.total_credits),
+        );
+
+        Ok(position.total_credits)
+    }
+
+    /// Return the cached reward multiplier for `user`, recomputing and caching
+    /// it if no valid cache entry exists (issue #652).
+    ///
+    /// The multiplier is stored in persistent storage keyed by
+    /// `DataKey::CachedMultiplier(user)`. Callers that change inputs that affect
+    /// the multiplier (e.g. `set_boost`) must invalidate the cache entry by
+    /// calling `invalidate_multiplier_cache`.
+    pub fn get_cached_multiplier(env: Env, user: Address) -> Result<u32, PoolError> {
+        let key = DataKey::CachedMultiplier(user.clone());
+        if let Some(cached) = env.storage().persistent().get::<_, u32>(&key) {
+            return Ok(cached);
+        }
+        let multiplier = read_global_multiplier(&env);
+        env.storage().persistent().set(&key, &multiplier);
+        Ok(multiplier)
+    }
+
+    /// Invalidate the cached multiplier for `user` so the next call to
+    /// `get_cached_multiplier` recomputes it from the current global multiplier.
+    pub fn invalidate_multiplier_cache(env: Env, user: Address) -> Result<(), PoolError> {
+        env.storage()
+            .persistent()
+            .remove(&DataKey::CachedMultiplier(user));
+        Ok(())
+    }
+
+    /// Returns audit history of reward multiplier changes for a user (issue #679).
+    ///
+    /// Provides a paginated list of all multiplier change events for the user,
+    /// showing when their effective multiplier was updated during checkpoints.
+    ///
+    /// ## Arguments
+    /// * `user` - The user address to query
+    /// * `start` - Zero-based index to start reading from
+    /// * `limit` - Maximum number of events to return
+    ///
+    /// ## Returns
+    /// * `MultiplierAuditPage` containing the events and total count
+    pub fn get_multiplier_audit(
+        env: Env,
+        user: Address,
+        start: u32,
+        limit: u32,
+    ) -> Result<MultiplierAuditPage, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let total = read_multiplier_audit_count(&env, &user);
+        let mut events = Vec::new(&env);
+
+        let end = start.saturating_add(limit).min(total);
+        for i in start..end {
+            if let Some(event) = env
+                .storage()
+                .persistent()
+                .get::<DataKey, MultiplierAuditEntry>(&DataKey::MultiplierAuditHistory(
+                    user.clone(),
+                    i,
+                ))
+            {
+                events.push_back(event);
+            }
+        }
+
+        Ok(MultiplierAuditPage { events, total })
+    }
+
+    /// Returns the reward multiplier change history for a user (issue #706).
+    ///
+    /// Provides a paginated list of all multiplier change events for `user` in
+    /// chronological order, recording the previous multiplier, new multiplier,
+    /// and ledger sequence at each checkpoint.
+    ///
+    /// ## Arguments
+    /// * `user` - The user address to query
+    /// * `start` - Zero-based index to start reading from
+    /// * `limit` - Maximum number of events to return
+    ///
+    /// ## Returns
+    /// * `MultiplierAuditPage` containing the events and total count
+    ///
+    /// ## Errors
+    /// * `NotInitialized` - If the pool has not been initialized
+    pub fn get_multiplier_history(
+        env: Env,
+        user: Address,
+        start: u32,
+        limit: u32,
+    ) -> Result<MultiplierAuditPage, PoolError> {
+        Self::get_multiplier_audit(env, user, start, limit)
+    }
+
+    /// Import multiplier data for a user (issue #700).
+    ///
+    /// Allows the admin to import multiplier data from an external source.
+    /// This can be used for migration or restoration purposes.
+    /// Requires admin authorization.
+    ///
+    /// ## Arguments
+    /// * `data` - The MultiplierData to import
+    ///
+    /// ## Returns
+    /// * `Result<(), PoolError>` - Success or error
+    ///
+    /// ## Errors
+    /// * `NotInitialized` - If the pool has not been initialized
+    /// * `InvalidGlobalMultiplier` - If the global multiplier in data is invalid
+    /// * `InvalidAllocation` - If the allocation percentage is invalid
+    /// * `InvalidAmount` - If the stake amount is invalid
+    pub fn import_multiplier(env: Env, data: MultiplierData) -> Result<(), PoolError> {
+        require_initialized(&env)?;
+        let admin = get_admin(&env)?;
+        admin.require_auth();
+        bump_instance(&env);
+
+        // Validate the data
+        if data.global_multiplier < 1 || data.global_multiplier > MAX_GLOBAL_MULTIPLIER {
+            return Err(PoolError::InvalidGlobalMultiplier);
+        }
+
+        if data.allocation_pct > 100 {
+            return Err(PoolError::InvalidAllocation);
+        }
+
+        if data.stake_amount < 0 {
+            return Err(PoolError::InvalidAmount);
+        }
+
+        // Set the global multiplier if different
+        let current_multiplier = read_global_multiplier(&env);
+        if data.global_multiplier != current_multiplier {
+            env.storage()
+                .instance()
+                .set(&DataKey::GlobalMultiplier, &data.global_multiplier);
+            env.storage()
+                .instance()
+                .set(&DataKey::GlobalMultiplierChangeLedger, &env.ledger().sequence());
+        }
+
+        // Import user-specific data if the user has an active stake
+        if data.has_active_stake && data.stake_amount > 0 {
+            // Set boost allocation if present
+            if data.allocation_pct > 0 {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::UserBoost(data.user.clone()), &data.allocation_pct);
+            }
+
+            // Create or update the user stake
+            let stake = UserStake {
+                amount: data.stake_amount,
+                start_ledger: data.exported_at_ledger,
+                credits_banked: data.banked_credits,
+                credit_rate: data.credit_rate,
+                multiplier: data.stake_multiplier,
+            };
+            set_user_stake(&env, &data.user, &stake);
+        }
+
+        Ok(())
+    }
+
+    /// Return detailed breakdown of multiplier calculation for transparency (#676, #718).
+    ///
+    /// Provides a complete view of how a user's reward multiplier is calculated,
+    /// including all intermediate values and the formula used. This allows users
+    /// to understand exactly how their rewards are computed and verify the
+    /// calculations independently.
+    ///
+    /// Returns `NotInitialized` if the pool has not been initialized.
+    pub fn get_multiplier_transparency(
+        env: Env,
+        user: Address,
+    ) -> Result<Transparency, PoolError> {
+        require_initialized(&env)?;
+        bump_instance(&env);
+
+        let global_multiplier = read_global_multiplier(&env);
+        let credit_rate = read_credit_rate(&env);
+
+        // Try to get user stake first, then position
+        let (stake_amount, allocation_pct, stake_multiplier, banked_credits) =
+            if let Some(stake) = get_user_stake(&env, &user) {
+                let alloc = get_user_boost(&env, &user).unwrap_or(0);
+                (stake.amount, alloc, stake.multiplier, stake.credits_banked)
+            } else if let Some(position) = get_position(&env, &user) {
+                // Locked positions don't use boost allocation
+                (position.amount, 0, global_multiplier, position.total_credits)
+            } else {
+                // User has no active stake
+                (0, 0, global_multiplier, 0)
+            };
+
+        // Calculate effective stake using the same formula as compute_total_stake
+        let effective_stake = if allocation_pct == 0 {
+            stake_amount
+        } else {
+            let principal = stake_amount * (100 - allocation_pct as i128) / 100;
+            let boosted = stake_amount * (allocation_pct as i128) * (stake_multiplier as i128) / 100;
+            principal + boosted
+        };
+
+        // Calculate credits per ledger
+        let credits_per_ledger = effective_stake
+            .saturating_mul(credit_rate)
+            .saturating_div(1);
+
+        // Build calculation breakdown string
+        let breakdown = if allocation_pct == 0 {
+            soroban_sdk::String::from_str(
+                &env,
+                "stake * credit_rate = credits_per_ledger",
+            )
+        } else {
+            soroban_sdk::String::from_str(
+                &env,
+                "principal + boosted * multiplier * credit_rate = credits_per_ledger",
+            )
+        };
+
+        Ok(Transparency {
+            user,
+            stake_amount,
+            allocation_pct,
+            global_multiplier,
+            stake_multiplier,
+            credit_rate,
+            effective_stake,
+            credits_per_ledger,
+            banked_credits,
+            calculation_breakdown: breakdown,
+        })
+    }
+
+    /// Alias with an explicit reward-oriented name for SDKs and explorers.
+    pub fn get_reward_multiplier_transparency(
+        env: Env,
+        user: Address,
+    ) -> Result<Transparency, PoolError> {
+        Self::get_multiplier_transparency(env, user)
+    }
+}

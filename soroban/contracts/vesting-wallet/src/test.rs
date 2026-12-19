@@ -5,7 +5,9 @@ use soroban_sdk::{
     symbol_short,
     testutils::{Address as _, Events, Ledger, MockAuth, MockAuthInvoke},
     token::{StellarAssetClient, TokenClient},
-    vec, Address, Env, IntoVal,
+    vec,
+    xdr::{ContractEventBody, ScVal},
+    Address, Env, IntoVal, TryFromVal,
 };
 
 // The contract crate is `#![no_std]`; the event assertions below collect into
@@ -100,14 +102,13 @@ fn test_release_rejects_when_wallet_balance_is_insufficient() {
 
     // Simulate an underfunded wallet (for example, tokens recovered by an
     // administrator). The release must fail before updating ReleasedAmount.
-    t.token
-        .transfer(&t.contract_id, &t.admin, &600i128);
+    t.token.transfer(&t.contract_id, &t.admin, &600i128);
 
     assert_eq!(
         t.client.try_release(),
         Err(Ok(VestingError::InsufficientBalance))
     );
-    assert_eq!(t.client.released_amount().unwrap(), 0);
+    assert_eq!(t.client.released_amount(), 0);
 }
 
 // ── Initialisation tests ──────────────────────────────────────────────────────
@@ -175,7 +176,12 @@ fn test_double_initialize_returns_error() {
 #[test]
 fn test_token_getter_returns_initialized_token_address() {
     let t = setup(0, 100, 1_000);
-    assert_eq!(t.client.token(), t.token_address);
+    let stored_token = t.client.token();
+    assert_eq!(stored_token, t.token_address);
+    assert_eq!(
+        TokenClient::new(&t.env, &stored_token).balance(&t.contract_id),
+        1_000
+    );
 }
 
 #[test]
@@ -245,22 +251,252 @@ fn test_compute_vested_is_safe_at_maximum_duration_and_ceiling() {
     let token_sac = StellarAssetClient::new(&env, &asset.address());
     token_sac.mint(&admin, &MAX_TOTAL_AMOUNT);
 
+    // The longest schedule `initialize` accepts (#684), at the largest amount
+    // the formula supports. Just before the end the elapsed portion is at its
+    // largest, so `total * elapsed` is the biggest product the formula can see.
     client.initialize(
         &beneficiary,
         &asset.address(),
         &MAX_TOTAL_AMOUNT,
         &0u32,
         &0u32,
-        &u32::MAX,
+        &MAX_VESTING_DURATION_LEDGERS,
         &false,
         &admin,
     );
     env.ledger()
-        .with_mut(|ledger| ledger.sequence_number = 2_000_000_000);
+        .with_mut(|ledger| ledger.sequence_number = MAX_VESTING_DURATION_LEDGERS - 1);
 
     let vested = client.vested_amount();
     assert!(vested > 0);
     assert!(vested <= MAX_TOTAL_AMOUNT);
+}
+
+// ── Schedule length limit (#684) ──────────────────────────────────────────────
+
+/// A deployed but uninitialised wallet whose `admin` already holds `funds` tokens,
+/// for tests that call `initialize` with hand-picked ledgers.
+struct FundedWallet {
+    env: Env,
+    contract_id: Address,
+    token_address: Address,
+    admin: Address,
+    beneficiary: Address,
+}
+
+fn funded_uninitialised_wallet(funds: i128) -> FundedWallet {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(token_admin);
+    StellarAssetClient::new(&env, &asset.address()).mint(&admin, &funds);
+    let contract_id = env.register(VestingWallet, ());
+    FundedWallet {
+        env,
+        contract_id,
+        token_address: asset.address(),
+        admin,
+        beneficiary,
+    }
+}
+
+#[test]
+fn test_max_vesting_duration_is_one_year_of_ledgers() {
+    assert_eq!(MAX_VESTING_DURATION_SECS, 31_536_000);
+    assert_eq!(MAX_VESTING_DURATION_LEDGERS, 6_307_200);
+}
+
+#[test]
+fn test_invalid_schedule_error_code_is_stable() {
+    assert_eq!(VestingError::InvalidSchedule as u32, 12);
+}
+
+#[test]
+fn test_initialize_accepts_a_schedule_of_exactly_the_maximum_duration() {
+    let w = funded_uninitialised_wallet(1_000);
+    let client = VestingWalletClient::new(&w.env, &w.contract_id);
+    let start = w.env.ledger().sequence();
+
+    client.initialize(
+        &w.beneficiary,
+        &w.token_address,
+        &1_000i128,
+        &start,
+        &start,
+        &(start + MAX_VESTING_DURATION_LEDGERS),
+        &false,
+        &w.admin,
+    );
+
+    let schedule = client.get_vesting_schedule();
+    assert_eq!(
+        schedule.end_ledger - schedule.start_ledger,
+        MAX_VESTING_DURATION_LEDGERS
+    );
+}
+
+#[test]
+fn test_initialize_rejects_a_schedule_one_ledger_over_the_maximum() {
+    let w = funded_uninitialised_wallet(1_000);
+    let client = VestingWalletClient::new(&w.env, &w.contract_id);
+    let start = w.env.ledger().sequence();
+
+    let result = client.try_initialize(
+        &w.beneficiary,
+        &w.token_address,
+        &1_000i128,
+        &start,
+        &start,
+        &(start + MAX_VESTING_DURATION_LEDGERS + 1),
+        &false,
+        &w.admin,
+    );
+
+    assert!(matches!(result, Err(Ok(VestingError::InvalidSchedule))));
+}
+
+#[test]
+fn test_initialize_rejects_a_schedule_that_used_to_be_accepted_at_u32_max_duration() {
+    let w = funded_uninitialised_wallet(1_000);
+    let client = VestingWalletClient::new(&w.env, &w.contract_id);
+
+    let result = client.try_initialize(
+        &w.beneficiary,
+        &w.token_address,
+        &1_000i128,
+        &0u32,
+        &0u32,
+        &u32::MAX,
+        &false,
+        &w.admin,
+    );
+
+    assert!(matches!(result, Err(Ok(VestingError::InvalidSchedule))));
+}
+
+#[test]
+fn test_the_limit_is_measured_from_start_so_a_late_cliff_does_not_extend_it() {
+    let w = funded_uninitialised_wallet(1_000);
+    let client = VestingWalletClient::new(&w.env, &w.contract_id);
+    let start = w.env.ledger().sequence();
+
+    // The cliff sits at the maximum duration and the end one ledger later:
+    // only one ledger of linear vesting remains, but the schedule as a whole
+    // is one ledger over the limit.
+    let result = client.try_initialize(
+        &w.beneficiary,
+        &w.token_address,
+        &1_000i128,
+        &start,
+        &(start + MAX_VESTING_DURATION_LEDGERS),
+        &(start + MAX_VESTING_DURATION_LEDGERS + 1),
+        &false,
+        &w.admin,
+    );
+
+    assert!(matches!(result, Err(Ok(VestingError::InvalidSchedule))));
+}
+
+#[test]
+fn test_a_rejected_schedule_leaves_the_wallet_uninitialised_and_funds_untouched() {
+    let w = funded_uninitialised_wallet(1_000);
+    let client = VestingWalletClient::new(&w.env, &w.contract_id);
+    let token = TokenClient::new(&w.env, &w.token_address);
+    let start = w.env.ledger().sequence();
+
+    let rejected = client.try_initialize(
+        &w.beneficiary,
+        &w.token_address,
+        &1_000i128,
+        &start,
+        &start,
+        &(start + MAX_VESTING_DURATION_LEDGERS + 1),
+        &false,
+        &w.admin,
+    );
+    assert!(matches!(rejected, Err(Ok(VestingError::InvalidSchedule))));
+
+    // Nothing was stored and no tokens moved.
+    assert!(matches!(
+        client.try_beneficiary(),
+        Err(Ok(VestingError::NotInitialized))
+    ));
+    assert_eq!(token.balance(&w.admin), 1_000);
+    assert_eq!(token.balance(&w.contract_id), 0);
+
+    // The wallet is still free to be initialised with a valid schedule.
+    client.initialize(
+        &w.beneficiary,
+        &w.token_address,
+        &1_000i128,
+        &start,
+        &start,
+        &(start + MAX_VESTING_DURATION_LEDGERS),
+        &false,
+        &w.admin,
+    );
+    assert_eq!(token.balance(&w.contract_id), 1_000);
+}
+
+#[test]
+fn test_the_amount_ceiling_error_takes_precedence_over_the_duration_limit() {
+    let w = funded_uninitialised_wallet(1_000);
+    let client = VestingWalletClient::new(&w.env, &w.contract_id);
+
+    // Both limits are broken: the amount is above the ceiling and the duration
+    // is above the maximum. The amount error is reported, as before.
+    let result = client.try_initialize(
+        &w.beneficiary,
+        &w.token_address,
+        &(MAX_TOTAL_AMOUNT + 1),
+        &0u32,
+        &0u32,
+        &u32::MAX,
+        &false,
+        &w.admin,
+    );
+
+    assert!(matches!(result, Err(Ok(VestingError::TotalAmountTooLarge))));
+}
+
+#[test]
+fn test_import_vesting_enforces_the_same_duration_limit() {
+    let w = funded_uninitialised_wallet(1_000);
+    let client = VestingWalletClient::new(&w.env, &w.contract_id);
+    let start = w.env.ledger().sequence();
+
+    let too_long = VestingSchedule {
+        beneficiary: w.beneficiary.clone(),
+        token: w.token_address.clone(),
+        total_amount: 1_000,
+        start_ledger: start,
+        cliff_ledger: start,
+        end_ledger: start + MAX_VESTING_DURATION_LEDGERS + 1,
+        revocable: false,
+    };
+    let rejected = client.try_import_vesting(&too_long, &w.token_address, &w.admin);
+    assert!(matches!(rejected, Err(Ok(VestingError::InvalidSchedule))));
+
+    let at_limit = VestingSchedule {
+        end_ledger: start + MAX_VESTING_DURATION_LEDGERS,
+        ..too_long
+    };
+    client.import_vesting(&at_limit, &w.token_address, &w.admin);
+    assert_eq!(
+        client.get_vesting_schedule().end_ledger,
+        start + MAX_VESTING_DURATION_LEDGERS
+    );
+}
+
+#[test]
+fn test_ordinary_schedules_are_unaffected_by_the_limit() {
+    // Short schedules, with and without a cliff, still initialise and vest.
+    let t = setup(10, 90, 1_000);
+    advance_ledgers(&t.env, 50);
+
+    assert_eq!(t.client.vested_amount(), 500);
 }
 
 #[test]
@@ -273,6 +509,24 @@ fn test_emergency_withdraw_returns_raw_balance_to_admin() {
     assert_eq!(returned, 1_000);
     assert_eq!(t.token.balance(&t.admin), 1_000);
     assert_eq!(t.token.balance(&t.contract_id), 0);
+}
+
+#[test]
+fn test_emergency_withdraw_after_partial_release_balances() {
+    // (#835) Beneficiary already claimed 500 of 1000 before the rescue; the
+    // remaining raw balance (500) goes to admin, and `releasable` must clamp
+    // to 0 rather than go negative now that vested is frozen below released.
+    let t = setup(0, 200, 1_000);
+    advance_ledgers(&t.env, 100); // 500 vested
+    t.client.release(); // beneficiary now holds 500, released_amount = 500
+
+    let returned = t.client.emergency_withdraw();
+
+    assert_eq!(returned, 500);
+    assert_eq!(t.token.balance(&t.admin), 500);
+    assert_eq!(t.token.balance(&t.beneficiary), 500);
+    assert_eq!(t.token.balance(&t.contract_id), 0);
+    assert_eq!(t.client.releasable(), 0);
 }
 
 // ── vested_amount / releasable tests ─────────────────────────────────────────
@@ -561,6 +815,80 @@ fn test_beneficiary_getter_tracks_transfer_beneficiary() {
 }
 
 #[test]
+fn test_transfer_beneficiary_requires_current_beneficiary_auth() {
+    let t = setup(50, 200, 1_000);
+    let new_beneficiary = Address::generate(&t.env);
+
+    t.env.mock_auths(&[MockAuth {
+        address: &t.admin,
+        invoke: &MockAuthInvoke {
+            contract: &t.contract_id,
+            fn_name: "transfer_beneficiary",
+            args: vec![&t.env, new_beneficiary.clone()],
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(t
+        .client
+        .try_transfer_beneficiary(&new_beneficiary)
+        .is_err());
+    assert_eq!(t.client.beneficiary(), t.beneficiary);
+}
+
+#[test]
+fn test_update_vesting_schedule_changes_dates_without_reducing_vested_amount() {
+    let t = setup(0, 200, 1_000);
+    let mut schedule = t.client.get_vesting_schedule();
+    schedule.end_ledger = t.start + 100;
+
+    t.client.update_vesting_schedule(&schedule);
+
+    let updated = t.client.get_vesting_schedule();
+    assert_eq!(updated.end_ledger, t.start + 100);
+    assert_eq!(t.client.schedule_version(), 2);
+}
+
+#[test]
+fn test_update_vesting_schedule_rejects_reducing_already_vested_amount() {
+    let t = setup(0, 200, 1_000);
+    advance_ledgers(&t.env, 50);
+    let mut schedule = t.client.get_vesting_schedule();
+    schedule.end_ledger = t.start + 300;
+
+    assert_eq!(
+        t.client.try_update_vesting_schedule(&schedule),
+        Err(Ok(VestingError::InvalidSchedule))
+    );
+    assert_eq!(t.client.get_vesting_schedule().end_ledger, t.start + 200);
+}
+
+#[test]
+fn test_accelerate_vesting_shortens_end_ledger_and_increases_vested_amount() {
+    let t = setup(0, 200, 1_000);
+    advance_ledgers(&t.env, 50);
+
+    t.client.accelerate_vesting(&u64::from(t.start + 100));
+
+    assert_eq!(
+        t.client.get_vesting_schedule().end_ledger,
+        t.start + 100
+    );
+    assert_eq!(t.client.vested_amount(), 500);
+}
+
+#[test]
+fn test_accelerate_vesting_rejects_non_accelerating_end_ledger() {
+    let t = setup(0, 200, 1_000);
+
+    assert_eq!(
+        t.client
+            .try_accelerate_vesting(&u64::from(t.start + 200)),
+        Err(Ok(VestingError::InvalidSchedule))
+    );
+}
+
+#[test]
 fn test_beneficiary_uninitialized_returns_not_initialized() {
     let env = Env::default();
     env.mock_all_auths();
@@ -620,6 +948,22 @@ fn test_revoke_after_partial_release_only_returns_unvested() {
     assert_eq!(t.token.balance(&t.beneficiary), 500);
 
     // releasable = vested_frozen(500) - released(500) = 0
+    assert_eq!(t.client.releasable(), 0);
+}
+
+#[test]
+fn test_release_after_revoke_returns_frozen_amount_not_rejected() {
+    // (#833) `release()` has no revoked-state guard of its own: it must still
+    // succeed after revoke, paying out exactly the frozen vested amount still
+    // owed, not error and not pay out more than the frozen cap.
+    let t = setup_revocable(0, 200, 1_000);
+    advance_ledgers(&t.env, 100); // 500 vested
+    t.client.revoke(); // vested frozen at 500; admin gets the other 500 now
+
+    let released = t.client.release();
+
+    assert_eq!(released, 500);
+    assert_eq!(t.token.balance(&t.beneficiary), 500);
     assert_eq!(t.client.releasable(), 0);
 }
 
@@ -1104,9 +1448,7 @@ fn test_transfer_beneficiary_rejects_the_zero_address() {
     let t = setup(0, 200, 1_000);
     let good = Address::generate(&t.env);
 
-    let rejected = t
-        .client
-        .try_transfer_beneficiary(&zero_address(&t.env));
+    let rejected = t.client.try_transfer_beneficiary(&zero_address(&t.env));
     assert!(
         matches!(rejected, Err(Ok(VestingError::InvalidInput))),
         "transfer_beneficiary must reject the zero address, which could strand the funds"
@@ -1115,4 +1457,437 @@ fn test_transfer_beneficiary_rejects_the_zero_address() {
     // A real address still works, and the rejected call changed nothing.
     t.client.transfer_beneficiary(&good);
     assert_eq!(t.client.beneficiary(), good);
+}
+
+// ── cliff-end notification (#615) ─────────────────────────────────────────────
+
+fn cliff_end_events(t: &TestEnv) -> std::vec::Vec<ScVal> {
+    let topic_vals: soroban_sdk::Vec<soroban_sdk::Val> = vec![
+        &t.env,
+        symbol_short!("vest").into_val(&t.env),
+        symbol_short!("cliff_end").into_val(&t.env),
+    ];
+    let mut topics: std::vec::Vec<ScVal> = std::vec::Vec::new();
+    for value in topic_vals.iter() {
+        topics.push(ScVal::try_from_val(&t.env, &value).unwrap());
+    }
+
+    t.env
+        .events()
+        .all()
+        .events()
+        .iter()
+        .filter_map(|event| match &event.body {
+            ContractEventBody::V0(body) if body.topics.as_slice() == topics.as_slice() => {
+                Some(body.data.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_cliff_end_payload(t: &TestEnv, data: &ScVal) {
+    let expected_val: soroban_sdk::Val =
+        (t.beneficiary.clone(), t.env.ledger().timestamp()).into_val(&t.env);
+    let expected = ScVal::try_from_val(&t.env, &expected_val).unwrap();
+    assert_eq!(*data, expected);
+}
+
+#[test]
+fn test_cliff_end_event_fires_once_when_cliff_is_reached() {
+    let t = setup(10, 100, 1_000);
+
+    advance_ledgers(&t.env, 9);
+    assert_eq!(t.client.release(), 0);
+    assert!(cliff_end_events(&t).is_empty());
+    assert!(!t.client.cliff_end_notified());
+
+    advance_ledgers(&t.env, 1);
+    assert!(t.client.release() > 0);
+    let events = cliff_end_events(&t);
+    assert_eq!(events.len(), 1);
+    assert_cliff_end_payload(&t, &events[0]);
+    assert!(t.client.cliff_end_notified());
+
+    t.client.release();
+    assert!(cliff_end_events(&t).is_empty());
+}
+
+#[test]
+fn test_no_cliff_schedule_does_not_emit_cliff_end_event() {
+    let t = setup(0, 100, 1_000);
+    advance_ledgers(&t.env, 50);
+
+    assert!(t.client.release() > 0);
+    assert!(cliff_end_events(&t).is_empty());
+    assert!(!t.client.cliff_end_notified());
+}
+
+#[test]
+fn test_revoke_before_cliff_does_not_emit_cliff_end_event() {
+    let t = setup_revocable(10, 100, 1_000);
+
+    t.client.revoke();
+    assert!(cliff_end_events(&t).is_empty());
+    assert!(!t.client.cliff_end_notified());
+}
+
+#[test]
+fn test_revoke_after_cliff_emits_cliff_end_event_once() {
+    let t = setup_revocable(10, 100, 1_000);
+
+    advance_ledgers(&t.env, 10);
+    t.client.revoke();
+    let events = cliff_end_events(&t);
+    assert_eq!(events.len(), 1);
+    assert_cliff_end_payload(&t, &events[0]);
+    assert!(t.client.cliff_end_notified());
+}
+
+// ── #693 — backup_schedule ────────────────────────────────────────────────────
+
+#[test]
+fn test_backup_schedule_captures_the_configured_schedule() {
+    let t = setup_revocable(10, 100, 1_000);
+
+    let backup = t.client.backup_schedule(&t.beneficiary);
+
+    assert_eq!(backup.version, 1);
+    assert_eq!(backup.backed_up_at_ledger, t.env.ledger().sequence());
+    assert_eq!(backup.schedule, t.client.get_vesting_schedule());
+    assert_eq!(backup.schedule.total_amount, 1_000);
+    assert!(backup.schedule.revocable);
+    assert_eq!(backup.admin, t.admin);
+    assert_eq!(backup.funder, t.admin);
+    assert_eq!(backup.treasury, None);
+    assert_eq!(backup.delegate, None);
+    assert_eq!(backup.released_amount, 0);
+    assert_eq!(backup.release_count, 0);
+    assert!(!backup.revoked);
+    assert_eq!(backup.revoked_vested, 0);
+}
+
+#[test]
+fn test_backup_schedule_records_release_progress() {
+    let t = setup(0, 100, 1_000);
+    advance_ledgers(&t.env, 50);
+    let released = t.client.release_all();
+    assert!(released > 0);
+
+    let backup = t.client.backup_schedule(&t.beneficiary);
+
+    assert_eq!(backup.released_amount, released);
+    assert_eq!(backup.release_count, 1);
+    assert_eq!(backup.backed_up_at_ledger, t.env.ledger().sequence());
+}
+
+#[test]
+fn test_backup_schedule_records_revocation() {
+    let t = setup_revocable(0, 100, 1_000);
+    advance_ledgers(&t.env, 40);
+    t.client.revoke();
+
+    let backup = t.client.backup_schedule(&t.beneficiary);
+
+    assert!(backup.revoked);
+    assert_eq!(backup.revoked_vested, t.client.vested_amount());
+    assert!(backup.revoked_vested > 0);
+}
+
+#[test]
+fn test_backup_schedule_records_treasury_delegate_and_admin_transfer() {
+    let t = setup(0, 100, 1_000);
+    let treasury = Address::generate(&t.env);
+    let delegate = Address::generate(&t.env);
+    let new_admin = Address::generate(&t.env);
+    t.client.set_treasury(&treasury);
+    t.client.delegate(&delegate);
+    t.client.transfer_admin(&new_admin);
+
+    let backup = t.client.backup_schedule(&t.beneficiary);
+
+    assert_eq!(backup.treasury, Some(treasury));
+    assert_eq!(backup.delegate, Some(delegate));
+    assert_eq!(backup.admin, new_admin);
+    // The funder is fixed at initialization and survives an admin transfer.
+    assert_eq!(backup.funder, t.admin);
+}
+
+#[test]
+fn test_backup_schedule_rejects_a_different_beneficiary() {
+    let t = setup(0, 100, 1_000);
+    let stranger = Address::generate(&t.env);
+
+    assert_eq!(
+        t.client.try_backup_schedule(&stranger),
+        Err(Ok(VestingError::InvalidInput))
+    );
+}
+
+#[test]
+fn test_backup_schedule_rejects_an_uninitialized_wallet() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register(VestingWallet, ());
+    let client = VestingWalletClient::new(&env, &contract_id);
+    let anyone = Address::generate(&env);
+
+    assert_eq!(
+        client.try_backup_schedule(&anyone),
+        Err(Ok(VestingError::NotInitialized))
+    );
+}
+
+#[test]
+fn test_backup_schedule_is_read_only_and_repeatable() {
+    let t = setup(0, 100, 1_000);
+    advance_ledgers(&t.env, 10);
+    let overview_before = t.client.get_vesting_overview();
+
+    let first = t.client.backup_schedule(&t.beneficiary);
+    let second = t.client.backup_schedule(&t.beneficiary);
+
+    assert_eq!(first, second);
+    assert_eq!(t.client.get_vesting_overview(), overview_before);
+    assert_eq!(t.client.release_count(), 0);
+}
+
+// ── compare_schedules ─────────────────────────────────────────────────────────
+
+#[test]
+fn test_compare_schedules_reports_diffs_and_winners() {
+    let w = funded_uninitialised_wallet(3_000);
+    let start = w.env.ledger().sequence();
+
+    let a = VestingWalletClient::new(&w.env, &w.contract_id);
+    a.initialize(&w.beneficiary, &w.token_address, &1_000i128, &start, &(start + 10), &(start + 100), &false, &w.admin);
+
+    let b_id = w.env.register(VestingWallet, ());
+    let b = VestingWalletClient::new(&w.env, &b_id);
+    b.initialize(&w.beneficiary, &w.token_address, &2_000i128, &start, &(start + 50), &(start + 200), &false, &w.admin);
+
+    advance_ledgers(&w.env, 50);
+
+    // Called on wallet `a`, comparing itself (local read) with `b` (cross-contract).
+    let cmp = a.compare_schedules(&w.contract_id, &b_id);
+    assert_eq!(cmp.total_amount_diff, -1_000);
+    assert_eq!(cmp.duration_a, 100);
+    assert_eq!(cmp.duration_b, 200);
+    assert_eq!(cmp.cliff_a, 10);
+    assert_eq!(cmp.cliff_b, 50);
+    assert_eq!(cmp.vested_bps_a, 5_000);
+    assert_eq!(cmp.vested_bps_b, 2_500);
+    assert!(cmp.same_token);
+    assert_eq!(cmp.faster_vesting, Some(w.contract_id.clone()));
+    assert_eq!(cmp.earlier_unlock, Some(w.contract_id.clone()));
+}
+
+#[test]
+fn test_compare_schedules_rejects_same_wallet_and_non_wallets() {
+    let w = funded_uninitialised_wallet(1_000);
+    let start = w.env.ledger().sequence();
+    let a = VestingWalletClient::new(&w.env, &w.contract_id);
+    a.initialize(&w.beneficiary, &w.token_address, &1_000i128, &start, &start, &(start + 100), &false, &w.admin);
+
+    assert_eq!(
+        a.try_compare_schedules(&w.contract_id, &w.contract_id),
+        Err(Ok(VestingError::InvalidInput))
+    );
+    let uninitialised = w.env.register(VestingWallet, ());
+    assert_eq!(
+        a.try_compare_schedules(&w.contract_id, &uninitialised),
+        Err(Ok(VestingError::InvalidInput))
+    );
+}
+
+// ── Issue #657: lock_schedule prevents further modifications ──────────────────
+
+#[test]
+fn test_lock_schedule_sets_locked_flag() {
+    let w = setup_schedule(0, 1_000, 1_000, false);
+    assert_eq!(w.client.is_schedule_locked(), false);
+    w.client.lock_schedule();
+    assert_eq!(w.client.is_schedule_locked(), true);
+}
+
+#[test]
+fn test_lock_schedule_idempotent_error_on_second_call() {
+    let w = setup_schedule(0, 1_000, 1_000, false);
+    w.client.lock_schedule();
+    assert_eq!(
+        w.client.try_lock_schedule(),
+        Err(Ok(VestingError::ScheduleAlreadyLocked)),
+    );
+}
+
+#[test]
+fn test_lock_schedule_emits_locked_event() {
+    use soroban_sdk::{symbol_short, testutils::Events, IntoVal};
+
+    let w = setup_schedule(0, 1_000, 1_000, false);
+    w.client.lock_schedule();
+
+    let events = w.env.events().all();
+    let matched = events.iter().any(|(_, topics, _)| {
+        topics
+            == soroban_sdk::vec![
+                &w.env,
+                symbol_short!("vest").into_val(&w.env),
+                symbol_short!("locked").into_val(&w.env),
+            ]
+    });
+    assert!(matched, "vest/locked event was not published");
+}
+
+// ── Issue #642: vesting schedule parameters are validated on initialize ────────
+
+#[test]
+fn test_initialize_rejects_start_in_past() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(token_admin.clone());
+    soroban_sdk::token::StellarAssetClient::new(&env, &asset.address()).mint(&admin, &1_000i128);
+
+    let start = env.ledger().sequence();
+    // Advance so start is in the past.
+    advance_ledgers(&env, 10);
+
+    let contract_id = env.register(VestingWallet, ());
+    let client = VestingWalletClient::new(&env, &contract_id);
+
+    // Should panic with "start must be in the future"
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.initialize(
+            &beneficiary,
+            &asset.address(),
+            &1_000i128,
+            &start,       // in the past
+            &start,
+            &(start + 100),
+            &false,
+            &admin,
+        );
+    }));
+    assert!(result.is_err(), "expected panic for past start_ledger");
+}
+
+#[test]
+fn test_initialize_rejects_end_not_after_cliff() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(token_admin.clone());
+    soroban_sdk::token::StellarAssetClient::new(&env, &asset.address()).mint(&admin, &1_000i128);
+
+    let start = env.ledger().sequence();
+    let cliff = start + 100;
+    let end = cliff; // end == cliff, not strictly after
+
+    let contract_id = env.register(VestingWallet, ());
+    let client = VestingWalletClient::new(&env, &contract_id);
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        client.initialize(
+            &beneficiary,
+            &asset.address(),
+            &1_000i128,
+            &start,
+            &cliff,
+            &end,
+            &false,
+            &admin,
+        );
+    }));
+    assert!(result.is_err(), "expected panic for end_ledger == cliff_ledger");
+}
+
+#[test]
+fn test_initialize_rejects_schedule_exceeding_max_duration() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let beneficiary = Address::generate(&env);
+    let token_admin = Address::generate(&env);
+    let asset = env.register_stellar_asset_contract_v2(token_admin.clone());
+    soroban_sdk::token::StellarAssetClient::new(&env, &asset.address()).mint(&admin, &1_000i128);
+
+    let start = env.ledger().sequence();
+    // MAX_VESTING_DURATION_LEDGERS = 365 * 24 * 3600 / 5 = 6_307_200
+    let too_long_end = start + 6_307_201u32;
+
+    let contract_id = env.register(VestingWallet, ());
+    let client = VestingWalletClient::new(&env, &contract_id);
+
+    assert_eq!(
+        client.try_initialize(
+            &beneficiary,
+            &asset.address(),
+            &1_000i128,
+            &start,
+            &start,
+            &too_long_end,
+            &false,
+            &admin,
+        ),
+        Err(Ok(VestingError::InvalidSchedule)),
+    );
+}
+
+// ── Issue #708: get_vesting_schedule_history ──────────────────────────────────
+
+#[test]
+fn test_get_vesting_schedule_history_rejects_uninitialized() {
+    let env = Env::default();
+    let contract_id = env.register(VestingWallet, ());
+    let client = VestingWalletClient::new(&env, &contract_id);
+
+    assert_eq!(
+        client.try_get_vesting_schedule_history(&0u32, &10u32),
+        Err(Ok(VestingError::NotInitialized)),
+    );
+}
+
+#[test]
+fn test_get_vesting_schedule_history_tracks_lifecycle_and_paginates() {
+    let t = setup(0, 100, 1_000);
+
+    // Initialization records the initial creation event.
+    let initial = t.client.get_vesting_schedule_history(&0u32, &10u32);
+    assert_eq!(initial.total, 1);
+    assert_eq!(initial.events.len(), 1);
+    assert_eq!(initial.events.get(0).unwrap().action, symbol_short!("created"));
+
+    // Revoking records a second event.
+    t.client.revoke();
+    let full = t.client.get_vesting_schedule_history(&0u32, &10u32);
+    assert_eq!(full.total, 2);
+    assert_eq!(full.events.len(), 2);
+    assert_eq!(full.events.get(1).unwrap().action, symbol_short!("revoked"));
+
+    // Pagination slice: start=1, limit=1.
+    let page = t.client.get_vesting_schedule_history(&1u32, &1u32);
+    assert_eq!(page.total, 2);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events.get(0).unwrap().action, symbol_short!("revoked"));
+}
+
+#[test]
+fn test_vested_amount_at_cliff_equals_start_vs_cliff_equals_start_plus_one() {
+    // #831: `cliff == start` collapses to "no lockup" (vesting begins
+    // immediately, proportional to elapsed time), while `cliff == start + 1`
+    // must still hard-block vesting for the one ledger before the cliff is
+    // reached.
+    let no_cliff = setup(0, 100, 1_000);
+    advance_ledgers(&no_cliff.env, 1);
+    assert_eq!(no_cliff.client.vested_amount(), 10);
+
+    let one_ledger_cliff = setup(1, 100, 1_000);
+    assert_eq!(one_ledger_cliff.client.vested_amount(), 0);
+    advance_ledgers(&one_ledger_cliff.env, 1);
+    assert!(one_ledger_cliff.client.vested_amount() > 0);
 }

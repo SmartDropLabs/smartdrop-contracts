@@ -50,6 +50,18 @@ Emitted by `upgrade_pool` after hot-swapping one registered pool's WASM.
 | `pool_address` | `Address` | Contract address of the upgraded pool. |
 | `new_wasm_hash` | `BytesN<32>` | The WASM hash the pool was upgraded to. |
 
+#### `upgrade_pool` Rejection & Error Mapping (#810)
+
+| Condition | Result / Code | Description |
+| :--- | :--- | :--- |
+| Non-factory-admin caller | Host auth error (`InvalidAction`) | Triggered by `admin.require_auth()` before `upgrade_pool_inner` runs; caller is not the current factory admin. |
+| Factory not initialized | `FactoryError::NotInitialized` (`2`) | `initialize` has not been called yet. |
+| Unknown `pool_id` | `FactoryError::PoolNotFound` (`7`) | No `PoolRecord` stored at `DataKey::Pool(pool_id)`. |
+| Pool admin != factory admin | `FactoryError::PoolAdminMismatch` (`9`) | Pool admin diverged from factory admin via independent `transfer_admin`. |
+| Same hash / missing `upgrade` / call failure | `FactoryError::PoolUpgradeFailed` (`10`) | Target pool rejected `upgrade`, lacks an `upgrade` entry point, or already runs `new_wasm_hash`. |
+| All-zero `new_wasm_hash` | `FactoryError::InvalidWasmHash` (`14`) | `new_wasm_hash` is `[0u8; 32]`. |
+| Stored factory admin is zero address | `FactoryError::InvalidAdmin` (`16`) | Defense-in-depth check before authenticating admin. |
+
 ### `wasm_set`
 Emitted by `set_pool_wasm_hash` when the WASM hash used for *future* `create_pool` deployments changes.
 
@@ -72,17 +84,16 @@ Emitted by `refresh_pool_ttls` after extending pool-record TTLs, so off-chain mo
 | `start_id` | `u32` | First pool ID in the refreshed range (inclusive). |
 | `end` | `u32` | One past the last pool ID in the refreshed range (exclusive). |
 
-### `pause_cr`
-Emitted by `pause_pool_creation` when the factory admin suspends `create_pool`.
+### `pool_gap`
+Emitted by `list_pools`, `list_pools_sorted`, and `get_pools_by_asset*` whenever a `pool_id < PoolCount` has no `PoolRecord` in persistent storage (#809).
 
-* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("factory"), symbol_short!("pause_cr"))`
-* **Payload:** `admin: Address` — bare value, not a tuple. The admin that paused pool creation.
-
-### `unps_cr`
-Emitted by `unpause_pool_creation` when the factory admin resumes `create_pool`.
-
-* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("factory"), symbol_short!("unps_cr"))`
-* **Payload:** `admin: Address` — bare value, not a tuple. The admin that resumed pool creation.
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("factory"), symbol_short!("pool_gap"))`
+* **Payload:** `pool_id: u32` — bare value, missing pool ID.
+* **Operator Severity:** **HIGH (Data-Integrity / Archival Alert)** — missing pool records below `PoolCount` indicate unexpected ledger archival (expired persistent TTL) or state corruption.
+* **Operator Remediation:**
+  1. Alert on any `(factory, pool_gap)` emission and inspect `DataKey::Pool(pool_id)` on Soroban RPC to confirm whether the entry is archived vs missing.
+  2. If archived, submit a `RestoreFootprint` transaction for `DataKey::Pool(pool_id)` via Soroban CLI/RPC and immediately run `refresh_pool_ttls(pool_id, 20)`.
+  3. Audit keeper cron cadence to ensure `refresh_pool_ttls` runs well within every 45-day window across `[0, PoolCount)`.
 
 ---
 
@@ -115,6 +126,18 @@ Emitted by `unlock_assets` when a user withdraws assets from the pool.
 | `credits_earned` | `i128` | The credits accrued and checkpointed during this unlock call (i.e. the delta since the previous checkpoint). |
 | `total_credits` | `i128` | The user's checkpointed total credit balance at the time of withdrawal. |
 
+### `chkpt`
+Emitted by the internal credit checkpoint when accrued credits are banked — from `stake`, `unstake`, `lock_assets`, `unlock_assets`, `withdraw_credits`, `emergency_withdraw`, `set_boost`, and `migrate_multiplier`. Only emitted when the accrued delta is greater than 0.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("chkpt"))`
+* **Payload Structure (tuple order):**
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `user` | `Address` | The user whose stake or position was checkpointed. |
+| `accrued` | `i128` | Credits accrued since the previous checkpoint and banked by this call. |
+| `total` | `i128` | The user's banked credit total after this checkpoint (`UserStake.credits_banked` or `Position.total_credits`). |
+
 ### `paused`
 Emitted by `pause`.
 
@@ -138,6 +161,18 @@ Emitted by `emergency_withdraw` (user-authorized, requires the pool to be paused
 | `admin` | `Address` | The pool admin address at the time of the emergency exit. |
 | `user` | `Address` | The user whose funds were returned. |
 | `total_returned` | `i128` | Combined amount returned across both the `Position` and `UserStake` records. |
+
+### `adm_prop`
+Emitted by `propose_admin` when an admin handoff is proposed.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("adm_prop"))`
+* **Payload Structure (tuple order):** `(current_admin: Address, proposed_admin: Address)`.
+
+### `adm_cnl`
+Emitted by `propose_admin` when an existing handoff is overwritten or cancelled by proposing the current admin. No cancellation event is emitted when there is no pending handoff.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("adm_cnl"))`
+* **Payload Structure (tuple order):** `(current_admin: Address, cancelled_admin: Address)`.
 
 ### `adm_xfr`
 Emitted by `transfer_admin` when the pool admin is rotated.
@@ -167,6 +202,11 @@ Emitted by `set_credit_rate`.
 | `old_rate` | `i128` | Credit rate before the update. |
 | `new_rate` | `i128` | Credit rate after the update. |
 | `ledger_sequence` | `u32` | The ledger sequence at the time of the update. |
+
+Every call also appends a `CreditRateEvent` to on-chain persistent storage,
+readable via `get_credit_rate_history`. That history is a storage-backed
+query, not a pubsub event, so it has no topic of its own — `rate_set` above
+is the only emitted event name for credit-rate changes.
 
 ### `lock_set`
 Emitted by `set_min_lock_period`.
@@ -198,6 +238,19 @@ Emitted by `set_global_multiplier`.
 * **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("boost"), symbol_short!("mult_set"))`
 * **Payload:** `multiplier: u32` — bare value, not a tuple. The newly configured global multiplier.
 
+### `mult_mig` (boost)
+Emitted by `migrate_multiplier` when an admin re-bases a staker onto the current global multiplier and credit rate (#688). Not emitted when the stake is already current.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("boost"), symbol_short!("mult_mig"))`
+* **Payload Structure (tuple order):**
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `user` | `Address` | The staker whose snapshot was migrated. |
+| `old_multiplier` | `u32` | The multiplier the stake had been holding. |
+| `new_multiplier` | `u32` | The global multiplier now in effect for the stake. |
+| `credits_banked` | `i128` | The stake's banked credits after settling accrual under the old snapshot. |
+
 ---
 
 ## 3. VestingWallet Contract (`soroban/contracts/vesting-wallet`)
@@ -218,6 +271,9 @@ Emitted by `initialize` when the vesting schedule is created.
 
 ### `released`
 Emitted by `release` (and by `release_all`) whenever a nonzero amount is transferred to the beneficiary. A call with nothing to release emits nothing.
+`released_total` is the cumulative amount released after this call, not the
+amount transferred by this call; indexers can use it directly as the running
+total.
 
 * **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("released"))`
 * **Payload Structure (tuple order):**
@@ -227,6 +283,35 @@ Emitted by `release` (and by `release_all`) whenever a nonzero amount is transfe
 | `beneficiary` | `Address` | The address that received the released tokens. |
 | `releasable` | `i128` | The amount transferred in this call. |
 | `released_total` | `i128` | The cumulative released total **after** this call. |
+
+### `cliff_end`
+Emitted once when a schedule with a real cliff (`cliff_ledger > start_ledger`) first reaches its cliff ledger. Triggers from `release`, `release_all`, `withdraw_early`, or `revoke`; repeated calls emit no further event. Schedules without a cliff emit nothing.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("cliff_end"))`
+* **Payload Structure (tuple order):**
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `beneficiary` | `Address` | The schedule's beneficiary. |
+| `timestamp` | `u64` | Ledger timestamp at the moment the cliff was detected. |
+
+### `ben_xfr`
+Emitted when the administrator transfers beneficiary rights.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("ben_xfr"))`
+* **Payload Structure (tuple order):**
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `old_beneficiary` | `Address` | Beneficiary before the transfer. |
+| `new_beneficiary` | `Address` | Beneficiary after the transfer. |
+
+### `sched_upd` and `vest_acc`
+Emitted after a successful vesting-date update or acceleration, respectively. Both carry the
+resulting `VestingSchedule` as the payload.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("sched_upd"))` or `(symbol_short!("vest"), symbol_short!("vest_acc"))`
+* **Payload:** `VestingSchedule`
 
 See [`vesting-api.md`](vesting-api.md) for the full VestingWallet entry-point reference.
 

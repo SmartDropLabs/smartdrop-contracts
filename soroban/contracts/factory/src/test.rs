@@ -8,10 +8,24 @@ use soroban_sdk::{
         Address as _, AuthorizedFunction, AuthorizedInvocation, Events as _, Ledger, MockAuth,
         MockAuthInvoke,
     },
-    vec, Address, BytesN, Env, IntoVal, Symbol,
+    vec, Address, BytesN, Env, IntoVal, String, Symbol,
 };
 
 use farming_pool::FarmingPoolClient;
+
+/// A test-only contract that answers SEP-41 `symbol` but has no `balance`
+/// entry point. Used to prove `validate_asset` rejects half-implemented token
+/// interfaces rather than treating any `symbol` responder as a stake asset
+/// (#542).
+#[contract]
+pub struct SymbolOnlyToken;
+
+#[contractimpl]
+impl SymbolOnlyToken {
+    pub fn symbol(env: Env) -> soroban_sdk::String {
+        soroban_sdk::String::from_str(&env, "FAKE")
+    }
+}
 
 // The contract crate is `#![no_std]`; these tests assert on `std` collection
 // types, so the shim is declared here (same as farming-pool's tests).
@@ -148,6 +162,8 @@ fn setup_with_pool_records(count: u32) -> TestEnv {
                 min_lock_period: 10 + pool_id,
                 daily_rate: (100 + pool_id as u128) * 17280,
                 wasm_hash: soroban_sdk::BytesN::from_array(&t.env, &[0; 32]),
+                deprecated: false,
+                version: 0,
             };
             t.env
                 .storage()
@@ -332,6 +348,15 @@ fn test_initialize_rejects_zero_wasm_hash() {
 }
 
 #[test]
+fn test_initialize_accepts_u256_max_wasm_hash() {
+    let (env, client) = setup_uninitialized();
+    let admin = Address::generate(&env);
+    let max_hash = BytesN::from_array(&env, &[0xffu8; 32]);
+    client.initialize(&admin, &max_hash);
+    assert_eq!(client.pool_wasm_hash(), max_hash);
+}
+
+#[test]
 fn test_set_pool_wasm_hash_rejects_zero_hash() {
     let t = setup();
     let zero_hash = BytesN::from_array(&t.env, &[0u8; 32]);
@@ -460,15 +485,21 @@ fn test_list_pools_returns_second_page() {
 
 #[test]
 fn test_list_pools_returns_partial_last_page() {
-    let t = setup_with_pool_records(25);
-    let page = t.client.list_pools(&20u32, &10u32);
+    let t = setup_with_pool_records(MAX_LIST_POOLS_LIMIT + 5);
+    let page = t.client.list_pools(&MAX_LIST_POOLS_LIMIT, &10u32);
 
     assert_eq!(page.records.len(), 5);
-    assert_eq!(page.next_start_id, 25);
-    assert_eq!(page.total, 25);
+    assert_eq!(page.next_start_id, MAX_LIST_POOLS_LIMIT + 5);
+    assert_eq!(page.total, MAX_LIST_POOLS_LIMIT + 5);
     assert!(!page.has_more);
-    assert_eq!(page.records.get(0).map(|record| record.0), Some(20));
-    assert_eq!(page.records.get(4).map(|record| record.0), Some(24));
+    assert_eq!(
+        page.records.get(0).map(|record| record.0),
+        Some(MAX_LIST_POOLS_LIMIT)
+    );
+    assert_eq!(
+        page.records.get(4).map(|record| record.0),
+        Some(MAX_LIST_POOLS_LIMIT + 4)
+    );
 }
 
 #[test]
@@ -495,14 +526,17 @@ fn test_list_pools_returns_empty_when_start_equals_count() {
 
 #[test]
 fn test_list_pools_caps_limit_at_twenty() {
-    let t = setup_with_pool_records(25);
+    let t = setup_with_pool_records(MAX_LIST_POOLS_LIMIT + 5);
     let page = t.client.list_pools(&0u32, &100u32);
 
-    assert_eq!(page.records.len(), 20);
-    assert_eq!(page.next_start_id, 20);
-    assert_eq!(page.total, 25);
+    assert_eq!(page.records.len(), MAX_LIST_POOLS_LIMIT);
+    assert_eq!(page.next_start_id, MAX_LIST_POOLS_LIMIT);
+    assert_eq!(page.total, MAX_LIST_POOLS_LIMIT + 5);
     assert!(page.has_more);
-    assert_eq!(page.records.get(19).map(|record| record.0), Some(19));
+    assert_eq!(
+        page.records.get(MAX_LIST_POOLS_LIMIT - 1).map(|record| record.0),
+        Some(MAX_LIST_POOLS_LIMIT - 1)
+    );
 }
 
 #[test]
@@ -758,6 +792,8 @@ fn test_upgrade_pool_non_upgradable_pool_returns_pool_upgrade_failed() {
         min_lock_period: 10,
         daily_rate: 100 * 17280,
         wasm_hash: soroban_sdk::BytesN::from_array(&t.env, &[0; 32]),
+        deprecated: false,
+        version: 0,
     };
     t.env.as_contract(&t.factory_addr, || {
         t.env
@@ -832,6 +868,7 @@ fn test_create_pools_batch_returns_ids_and_registers_every_pool() {
             global_multiplier: 2,
             min_lock_period: 100,
             min_stake_amount: 1_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
         },
         PoolParams {
             asset: asset_b.clone(),
@@ -839,6 +876,7 @@ fn test_create_pools_batch_returns_ids_and_registers_every_pool() {
             global_multiplier: 3,
             min_lock_period: 200,
             min_stake_amount: 2_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
         },
     ];
 
@@ -861,6 +899,7 @@ fn test_create_pools_batch_rolls_back_when_any_pool_is_invalid() {
             global_multiplier: 2,
             min_lock_period: 100,
             min_stake_amount: 1_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
         },
         PoolParams {
             asset: test_asset(&t.env),
@@ -868,6 +907,7 @@ fn test_create_pools_batch_rolls_back_when_any_pool_is_invalid() {
             global_multiplier: 0,
             min_lock_period: 100,
             min_stake_amount: 1_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
         },
     ];
 
@@ -876,6 +916,48 @@ fn test_create_pools_batch_rolls_back_when_any_pool_is_invalid() {
         Err(Ok(FactoryError::InvalidGlobalMultiplier))
     );
     assert_eq!(t.client.pool_count(), 0);
+}
+
+#[test]
+fn test_create_pools_batch_rejects_more_than_max_batch_size() {
+    let t = setup();
+    let mut pools = vec![&t.env];
+    for _ in 0..=MAX_BATCH_SIZE {
+        pools.push_back(PoolParams {
+            asset: test_asset(&t.env),
+            daily_rate: 17_280_000,
+            global_multiplier: 2,
+            min_lock_period: 100,
+            min_stake_amount: 1_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
+        });
+    }
+
+    assert_eq!(
+        t.client.try_create_pools_batch(&pools),
+        Err(Ok(FactoryError::BatchTooLarge))
+    );
+    assert_eq!(t.client.pool_count(), 0);
+}
+
+#[test]
+fn test_create_pools_batch_accepts_exactly_max_batch_size() {
+    let t = setup();
+    let mut pools = vec![&t.env];
+    for _ in 0..MAX_BATCH_SIZE {
+        pools.push_back(PoolParams {
+            asset: test_asset(&t.env),
+            daily_rate: 17_280_000,
+            global_multiplier: 2,
+            min_lock_period: 100,
+            min_stake_amount: 1_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
+        });
+    }
+
+    let ids = t.client.create_pools_batch(&pools);
+    assert_eq!(ids.len(), MAX_BATCH_SIZE);
+    assert_eq!(t.client.pool_count(), MAX_BATCH_SIZE);
 }
 
 #[test]
@@ -1227,6 +1309,48 @@ fn test_create_pool_uses_deterministic_pool_addresses() {
 }
 
 #[test]
+fn test_deterministic_pool_address_fixture_for_sdk() {
+    let t = setup();
+
+    // Known salt byte vectors documented in docs/POOL_ADDRESS_DERIVATION.md (#814).
+    let expected_salt_0 = [0u8; 32];
+    let mut expected_salt_1 = [0u8; 32];
+    expected_salt_1[31] = 1;
+    let mut expected_salt_258 = [0u8; 32];
+    expected_salt_258[30] = 0x01;
+    expected_salt_258[31] = 0x02;
+
+    assert_eq!(
+        pool_salt(&t.env, 0),
+        BytesN::from_array(&t.env, &expected_salt_0)
+    );
+    assert_eq!(
+        pool_salt(&t.env, 1),
+        BytesN::from_array(&t.env, &expected_salt_1)
+    );
+    assert_eq!(
+        pool_salt(&t.env, 258),
+        BytesN::from_array(&t.env, &expected_salt_258)
+    );
+
+    // Distinct assets derive identical addresses for the same (factory, pool_id) fixture.
+    let asset0 = test_asset(&t.env);
+    let asset1 = test_asset(&t.env);
+    let pred0 = expected_pool_address(&t.env, &t.factory_addr, 0);
+    let pred1 = expected_pool_address(&t.env, &t.factory_addr, 1);
+
+    let id0 = t
+        .client
+        .create_pool(&asset0, &4_320_000u128, &2u32, &50u64, &0i128);
+    let id1 = t
+        .client
+        .create_pool(&asset1, &4_320_000u128, &2u32, &50u64, &0i128);
+    assert_eq!(t.client.get_pool(&id0).address, pred0);
+    assert_eq!(t.client.get_pool(&id1).address, pred1);
+    assert_ne!(pred0, pred1);
+}
+
+#[test]
 fn test_create_pool_rejects_zero_daily_rate() {
     let t = setup();
     let asset = test_asset(&t.env);
@@ -1256,22 +1380,18 @@ fn test_create_pool_rejects_dust_minimum_stake() {
 }
 
 #[test]
-fn test_create_pool_accepts_daily_rate_below_ledgers_per_day_with_ceiling_rounding() {
+fn test_create_pool_rejects_daily_rate_below_ledgers_per_day() {
     let t = setup();
     let asset = test_asset(&t.env);
 
-    // Before #148 the daily_rate -> credit_rate conversion truncated, so a
-    // sub-LEDGERS_PER_DAY daily_rate (17_279) became 0 and was rejected. Now it
-    // uses ceiling division, so it rounds up to credit_rate = 1 and the pool is
-    // created successfully.
-    let pool_id = t
+    // Any daily_rate below LEDGERS_PER_DAY (17_280) is rejected to prevent
+    // over-accrual: ceiling division would map it to credit_rate = 1 (identical
+    // to LEDGERS_PER_DAY), rewarding more than the caller intended. See #600.
+    let result = t
         .client
-        .create_pool(&asset, &17_279u128, &2u32, &25u64, &0i128);
-    assert_eq!(pool_id, 0);
-
-    let pool_addr = t.client.get_pool(&pool_id).address;
-    let pool = FarmingPoolClient::new(&t.env, &pool_addr);
-    assert_eq!(pool.credit_rate(), 1);
+        .try_create_pool(&asset, &17_279u128, &2u32, &25u64, &0i128);
+    assert_eq!(result, Err(Ok(FactoryError::InvalidCreditRate)));
+    assert_eq!(t.client.pool_count(), 0);
 }
 
 #[test]
@@ -1420,14 +1540,77 @@ fn test_create_pool_rejects_zero_min_lock_period() {
 fn test_create_pool_rejects_factory_address_as_asset() {
     let t = setup();
 
+    let result = t
+        .client
+        .try_create_pool(&t.factory_addr, &1_728_000u128, &2u32, &25u64, &0i128);
+    assert_eq!(result, Err(Ok(FactoryError::InvalidAsset)));
+    assert_eq!(t.client.pool_count(), 0);
+}
+
+#[test]
+fn test_create_pool_rejects_min_stake_amount_below_negative_max() {
+    let t = setup();
+    let asset = test_asset(&t.env);
+
     let result = t.client.try_create_pool(
-        &t.factory_addr,
+        &asset,
         &1_728_000u128,
         &2u32,
         &25u64,
-        &0i128,
+        &(0i128 - MAX_STAKE_AMOUNT - 1),
     );
+    assert_eq!(result, Err(Ok(FactoryError::InvalidMinStakeAmount)));
+    assert_eq!(t.client.pool_count(), 0);
+}
+
+#[test]
+fn test_create_pool_rejects_i128_min_min_stake_amount() {
+    let t = setup();
+    let asset = test_asset(&t.env);
+
+    let result = t
+        .client
+        .try_create_pool(&asset, &1_728_000u128, &2u32, &25u64, &i128::MIN);
+    assert_eq!(result, Err(Ok(FactoryError::InvalidMinStakeAmount)));
+    assert_eq!(t.client.pool_count(), 0);
+}
+
+#[test]
+fn test_create_pool_rejects_asset_equal_to_admin() {
+    let t = setup();
+    let asset = test_asset(&t.env);
+
+    // Point the factory admin at the token contract so `asset == admin`, then
+    // confirm the pool is refused rather than deployed with a token-controlled
+    // admin (#541).
+    t.client.transfer_admin(&asset);
+    t.env.mock_all_auths();
+
+    let result = t
+        .client
+        .try_create_pool(&asset, &1_728_000u128, &2u32, &25u64, &0i128);
     assert_eq!(result, Err(Ok(FactoryError::InvalidAsset)));
+    assert_eq!(t.client.pool_count(), 0);
+}
+
+#[test]
+fn test_create_pool_rejects_asset_without_balance_entry_point() {
+    let t = setup();
+    let asset = t.env.register(SymbolOnlyToken, ());
+
+    let result = t
+        .client
+        .try_create_pool(&asset, &1_728_000u128, &2u32, &25u64, &0i128);
+    assert_eq!(result, Err(Ok(FactoryError::InvalidAsset)));
+    assert_eq!(t.client.pool_count(), 0);
+}
+
+#[test]
+fn test_create_pools_batch_rejects_empty_batch() {
+    let t = setup();
+
+    let result = t.client.try_create_pools_batch(&vec![&t.env]);
+    assert_eq!(result, Err(Ok(FactoryError::EmptyBatch)));
     assert_eq!(t.client.pool_count(), 0);
 }
 
@@ -1485,6 +1668,7 @@ fn test_create_pools_batch_rejects_non_token_asset() {
             global_multiplier: 2,
             min_lock_period: 100,
             min_stake_amount: 1_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
         },
         PoolParams {
             asset: Address::generate(&t.env),
@@ -1492,6 +1676,7 @@ fn test_create_pools_batch_rejects_non_token_asset() {
             global_multiplier: 2,
             min_lock_period: 100,
             min_stake_amount: 1_000_000,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
         },
     ];
 
@@ -1583,7 +1768,11 @@ fn test_refresh_pool_ttls_stays_permissionless_for_any_caller() {
     let t = setup_with_pool_records(3);
     let stranger = Address::generate(&t.env);
     // No admin auth provided at all: assert the refresh still succeeds.
-    let sweep = t.client.try_refresh_pool_ttls(&0u32, &3u32).unwrap().unwrap();
+    let sweep = t
+        .client
+        .try_refresh_pool_ttls(&0u32, &3u32)
+        .unwrap()
+        .unwrap();
     assert_eq!(sweep.refreshed.len(), 3);
     assert_eq!(sweep.missing, 0);
     assert_eq!(
@@ -1641,7 +1830,10 @@ fn test_refresh_pool_ttls_reports_only_existing_pools_and_counts_gaps() {
     assert_eq!(sweep.refreshed.len(), 2);
     assert_eq!(sweep.refreshed.get(0), Some(p0));
     assert_eq!(sweep.refreshed.get(1), Some(p2));
-    assert_eq!(sweep.missing, 1, "the gap must be reported, not silently skipped");
+    assert_eq!(
+        sweep.missing, 1,
+        "the gap must be reported, not silently skipped"
+    );
     assert_eq!(sweep.end_id, p2 + 1);
 
     for id in [p0, p2] {
@@ -1904,6 +2096,48 @@ fn test_get_pools_by_admin_returns_created_pools() {
 }
 
 #[test]
+fn test_get_pools_by_admin_paged_with_sparse_distribution() {
+    let t = setup();
+    let other_admin = Address::generate(&t.env);
+    let mut expected_primary = vec![&t.env];
+
+    // Create 23 pools for t.admin interleaved sparsely with pools created by other_admin (#813).
+    for i in 0..35u32 {
+        let asset = test_asset(&t.env);
+        if i % 3 == 1 {
+            t.client.transfer_admin(&other_admin);
+            t.client
+                .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+            t.client.transfer_admin(&t.admin);
+        } else {
+            let pid = t
+                .client
+                .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+            expected_primary.push_back(pid);
+        }
+    }
+
+    assert_eq!(expected_primary.len(), 23);
+    assert_eq!(t.client.get_admin_pool_count(&t.admin), 23);
+
+    // First page (capped at 20 when requesting >20), second page returns remaining 3, beyond end empty.
+    let page1 = t.client.get_pools_by_admin_paged(&t.admin, &0u32, &50u32);
+    assert_eq!(page1.len(), 20);
+    for idx in 0..20u32 {
+        assert_eq!(page1.get(idx).unwrap(), expected_primary.get(idx).unwrap());
+    }
+
+    let page2 = t.client.get_pools_by_admin_paged(&t.admin, &20u32, &20u32);
+    assert_eq!(page2.len(), 3);
+    for idx in 0..3u32 {
+        assert_eq!(page2.get(idx).unwrap(), expected_primary.get(20 + idx).unwrap());
+    }
+
+    let empty = t.client.get_pools_by_admin_paged(&t.admin, &23u32, &10u32);
+    assert_eq!(empty.len(), 0);
+}
+
+#[test]
 fn test_get_admin_pool_count_tracks_pools_created_by_admin() {
     let t = setup();
     assert_eq!(t.client.get_admin_pool_count(&t.admin), 0);
@@ -1937,13 +2171,9 @@ fn test_create_pool_rejects_minimum_stake_above_the_maximum() {
     let t = setup();
     let asset = test_asset(&t.env);
 
-    let result = t.client.try_create_pool(
-        &asset,
-        &1_728_000u128,
-        &2u32,
-        &25u64,
-        &(10i128.pow(18) + 1),
-    );
+    let result =
+        t.client
+            .try_create_pool(&asset, &1_728_000u128, &2u32, &25u64, &(10i128.pow(18) + 1));
 
     assert_eq!(result, Err(Ok(FactoryError::InvalidMinStakeAmount)));
     assert_eq!(t.client.pool_count(), 0);
@@ -2005,9 +2235,15 @@ fn test_create_pool_maintains_the_asset_index() {
     let asset = test_asset(&t.env);
     let other_asset = test_asset(&t.env);
 
-    let first = t.client.create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
-    let second = t.client.create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
-    let other = t.client.create_pool(&other_asset, &1_728_000u128, &2u32, &10u64, &0i128);
+    let first = t
+        .client
+        .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+    let second = t
+        .client
+        .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+    let other = t
+        .client
+        .create_pool(&other_asset, &1_728_000u128, &2u32, &10u64, &0i128);
 
     // The index returns only the pools for the requested asset...
     let page = t.client.get_pools_by_asset(&asset, &0u32, &10u32);
@@ -2031,12 +2267,17 @@ fn test_asset_pool_count_agrees_with_the_index() {
 
     assert_eq!(t.client.pool_count_by_asset(&asset), 0);
 
-    t.client.create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
-    t.client.create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+    t.client
+        .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+    t.client
+        .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
 
     assert_eq!(t.client.pool_count_by_asset(&asset), 2);
     assert_eq!(
-        t.client.get_pools_by_asset(&asset, &0u32, &10u32).records.len(),
+        t.client
+            .get_pools_by_asset(&asset, &0u32, &10u32)
+            .records
+            .len(),
         2
     );
 }
@@ -2055,6 +2296,7 @@ fn test_create_pools_batch_maintains_the_asset_index() {
             global_multiplier: 2u32,
             min_lock_period: 10u64,
             min_stake_amount: 0i128,
+            metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
         });
     }
     batch.push_back(PoolParams {
@@ -2063,6 +2305,7 @@ fn test_create_pools_batch_maintains_the_asset_index() {
         global_multiplier: 2u32,
         min_lock_period: 10u64,
         min_stake_amount: 0i128,
+        metadata: PoolMetadata { name: String::from_str(&env, "test-pool") },
     });
 
     let created = t.client.create_pools_batch(&batch);
@@ -2082,7 +2325,8 @@ fn test_asset_index_survives_a_paginated_walk() {
     let t = setup();
     let asset = test_asset(&t.env);
     for _ in 0..3 {
-        t.client.create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
+        t.client
+            .create_pool(&asset, &1_728_000u128, &2u32, &10u64, &0i128);
     }
     t.client
         .create_pool(&test_asset(&t.env), &1_728_000u128, &2u32, &10u64, &0i128);
@@ -2106,5 +2350,540 @@ fn test_asset_index_survives_a_paginated_walk() {
         collected.len(),
         3,
         "every indexed pool for the asset should be returned exactly once"
+    );
+}
+
+// ── get_pool_risk (#614) ───────────────────────────────────────────────────────
+
+fn risk_pool_record(
+    env: &Env,
+    wasm_hash: &BytesN<32>,
+    credit_rate: i128,
+    min_lock_period: u32,
+    deprecated: bool,
+) -> PoolRecord {
+    PoolRecord {
+        address: Address::generate(env),
+        asset: Address::generate(env),
+        credit_rate,
+        global_multiplier: 1_000,
+        min_lock_period,
+        daily_rate: (credit_rate as u128) * 17_280,
+        wasm_hash: wasm_hash.clone(),
+        deprecated,
+        version: 0,
+    }
+}
+
+/// Fixture-free setup: writes pool records straight to storage after a tiny
+/// WASM upload, so risk tests never depend on the oversized farming-pool WASM.
+fn setup_risk_fixture(
+    env: &Env,
+    wasm_hash: &BytesN<32>,
+    configs: &[(PoolRecord, i128, i128)],
+) -> (FactoryClient<'static>, Address) {
+    env.mock_all_auths();
+    let admin = Address::generate(env);
+    let factory_addr = env.register(Factory, ());
+    let client = FactoryClient::new(env, &factory_addr);
+    client.initialize(&admin, wasm_hash);
+    let client =
+        unsafe { core::mem::transmute::<FactoryClient<'_>, FactoryClient<'static>>(client) };
+
+    env.as_contract(&factory_addr, || {
+        for (pool_id, (record, tvl, insurance)) in configs.iter().enumerate() {
+            let pool_id = pool_id as u32;
+            env.storage()
+                .persistent()
+                .set(&DataKey::Pool(pool_id), record);
+            env.storage()
+                .persistent()
+                .set(&DataKey::PoolTvl(pool_id), tvl);
+            if *insurance > 0 {
+                env.storage()
+                    .persistent()
+                    .set(&DataKey::InsuranceFund(pool_id), insurance);
+            }
+        }
+        env.storage()
+            .instance()
+            .set(&DataKey::PoolCount, &(configs.len() as u32));
+    });
+
+    (client, factory_addr)
+}
+
+#[test]
+fn test_get_pool_risk_healthy_pool_scores_zero() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [(
+        risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false),
+        10_000_000i128,
+        0i128,
+    )];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    assert_eq!(client.get_pool_risk(&0), 0);
+    assert_eq!(client.get_pool_risk(&0), client.get_pool_risk(&0));
+}
+
+#[test]
+fn test_get_pool_risk_all_signals_fire_and_are_capped() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let outdated = BytesN::from_array(&env, &[9; 32]);
+    let configs = [(
+        risk_pool_record(&env, &outdated, 60_000_000, 1, true),
+        0i128,
+        0i128,
+    )];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    assert_eq!(client.get_pool_risk(&0), 100);
+}
+
+#[test]
+fn test_get_pool_risk_insurance_offsets_deprecation_and_short_lock() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [(
+        risk_pool_record(&env, &wasm_hash, 0, 1, true),
+        10_000_000i128,
+        10_000_000i128,
+    )];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    assert_eq!(client.get_pool_risk(&0), 50);
+}
+
+#[test]
+fn test_get_pool_risk_rejects_uninitialized_and_unknown_pool() {
+    let (_, uninitialized) = setup_uninitialized();
+    assert_eq!(
+        uninitialized.try_get_pool_risk(&0),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &[]);
+    assert_eq!(
+        client.try_get_pool_risk(&0),
+        Err(Ok(FactoryError::PoolNotFound))
+    );
+}
+
+// ── compare_pools (#617) ───────────────────────────────────────────────────────
+
+#[test]
+fn test_compare_pools_returns_requested_order_with_risk_and_state() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let outdated = BytesN::from_array(&env, &[9; 32]);
+    let configs = [
+        (
+            risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false),
+            10_000_000i128,
+            0i128,
+        ),
+        (
+            risk_pool_record(&env, &outdated, 60_000_000, 1, true),
+            0i128,
+            0i128,
+        ),
+    ];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    let compared = client.compare_pools(&vec![&env, 1u32, 0u32]);
+    assert_eq!(compared.len(), 2);
+
+    let risky = compared.get(0).unwrap();
+    assert_eq!(risky.pool_id, 1);
+    assert_eq!(risky.risk_score, 100);
+    assert_eq!(risky.deprecated, true);
+    assert_eq!(risky.tvl, 0);
+    assert_eq!(risky.credit_rate, 60_000_000);
+
+    let healthy = compared.get(1).unwrap();
+    assert_eq!(healthy.pool_id, 0);
+    assert_eq!(healthy.risk_score, 0);
+    assert_eq!(healthy.deprecated, false);
+    assert_eq!(healthy.tvl, 10_000_000);
+    assert_eq!(healthy.address, configs[0].0.address);
+    assert_eq!(healthy.asset, configs[0].0.asset);
+}
+
+#[test]
+fn test_compare_pools_rejects_invalid_requests() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [(
+        risk_pool_record(&env, &wasm_hash, 1_000, 100, false),
+        1_000_000i128,
+        0i128,
+    )];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    assert_eq!(
+        client.try_compare_pools(&vec![&env]),
+        Err(Ok(FactoryError::EmptyPoolList))
+    );
+    assert_eq!(
+        client.try_compare_pools(&vec![&env, 0u32, 0u32]),
+        Err(Ok(FactoryError::DuplicatePoolId))
+    );
+    assert_eq!(
+        client.try_compare_pools(&vec![&env, 99u32]),
+        Err(Ok(FactoryError::PoolNotFound))
+    );
+
+    let mut too_many: Vec<u32> = Vec::new(&env);
+    for id in 0..11 {
+        too_many.push_back(id);
+    }
+    assert_eq!(
+        client.try_compare_pools(&too_many),
+        Err(Ok(FactoryError::TooManyPools))
+    );
+}
+
+#[test]
+fn test_compare_pools_requires_initialization() {
+    let (env, uninitialized) = setup_uninitialized();
+    assert_eq!(
+        uninitialized.try_compare_pools(&vec![&env, 0u32]),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+}
+
+#[test]
+fn test_recommend_pools_uses_votes_and_ranks_eligible_pools() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [
+        (
+            risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false),
+            10_000_000i128,
+            0i128,
+        ),
+        (
+            risk_pool_record(&env, &wasm_hash, 60_000_000, 1, false),
+            0i128,
+            0i128,
+        ),
+        (
+            risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false),
+            10_000_000i128,
+            0i128,
+        ),
+        (
+            risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, true),
+            10_000_000i128,
+            0i128,
+        ),
+    ];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+    let user = Address::generate(&env);
+    client.vote_on_pool(&1, &user, &true);
+    client.vote_on_pool(&2, &user, &false);
+
+    assert_eq!(
+        client.recommend_pools(&user),
+        vec![&env, 1u32, 0u32]
+    );
+}
+
+#[test]
+fn test_recommend_pools_returns_empty_and_requires_initialization() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &[]);
+    let user = Address::generate(&env);
+    assert_eq!(client.recommend_pools(&user), vec![&env]);
+
+    let (_, uninitialized) = setup_uninitialized();
+    assert_eq!(
+        uninitialized.try_recommend_pools(&user),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+}
+
+// ── pool dependency graph (#668) ────────────────────────────────────────────────
+
+#[test]
+fn test_set_and_get_pool_dependencies() {
+    let t = setup_with_pool_records(3);
+
+    t.client
+        .set_pool_dependencies(&2, &vec![&t.env, 0u32, 1u32]);
+
+    assert_eq!(t.client.get_pool_dependencies(&2), vec![&t.env, 0u32, 1u32]);
+    assert_eq!(t.client.get_pool_dependencies(&0), vec![&t.env]);
+}
+
+#[test]
+fn test_set_pool_dependencies_replaces_previous_list() {
+    let t = setup_with_pool_records(3);
+
+    t.client.set_pool_dependencies(&2, &vec![&t.env, 0u32]);
+    t.client.set_pool_dependencies(&2, &vec![&t.env, 1u32]);
+
+    assert_eq!(t.client.get_pool_dependencies(&2), vec![&t.env, 1u32]);
+}
+
+#[test]
+fn test_get_dependency_graph_includes_only_pools_with_dependencies_set() {
+    let t = setup_with_pool_records(3);
+
+    t.client.set_pool_dependencies(&1, &vec![&t.env, 0u32]);
+    t.client
+        .set_pool_dependencies(&2, &vec![&t.env, 0u32, 1u32]);
+
+    let graph = t.client.get_dependency_graph();
+    assert_eq!(graph.edges.len(), 2);
+    assert_eq!(graph.edges.get(0).unwrap(), (1u32, vec![&t.env, 0u32]));
+    assert_eq!(
+        graph.edges.get(1).unwrap(),
+        (2u32, vec![&t.env, 0u32, 1u32])
+    );
+}
+
+#[test]
+fn test_set_pool_dependencies_rejects_invalid_requests() {
+    let t = setup_with_pool_records(2);
+
+    assert_eq!(
+        t.client.try_set_pool_dependencies(&99, &vec![&t.env]),
+        Err(Ok(FactoryError::PoolNotFound))
+    );
+    assert_eq!(
+        t.client.try_set_pool_dependencies(&0, &vec![&t.env, 99u32]),
+        Err(Ok(FactoryError::PoolNotFound))
+    );
+    assert_eq!(
+        t.client.try_set_pool_dependencies(&0, &vec![&t.env, 0u32]),
+        Err(Ok(FactoryError::SelfDependency))
+    );
+
+    let mut too_many: Vec<u32> = Vec::new(&t.env);
+    for id in 0..11 {
+        too_many.push_back(id);
+    }
+    assert_eq!(
+        t.client.try_set_pool_dependencies(&0, &too_many),
+        Err(Ok(FactoryError::TooManyDependencies))
+    );
+}
+
+#[test]
+fn test_set_pool_dependencies_requires_admin_auth() {
+    let t = setup_with_pool_records(2);
+    t.env.mock_auths(&[]);
+
+    assert!(t
+        .client
+        .try_set_pool_dependencies(&0, &vec![&t.env, 1u32])
+        .is_err());
+}
+
+#[test]
+fn test_pool_dependencies_require_initialization() {
+    let (_env, uninitialized) = setup_uninitialized();
+    assert_eq!(
+        uninitialized.try_get_dependency_graph(),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+    assert_eq!(
+        uninitialized.try_get_pool_dependencies(&0),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+}
+
+// ── compare_configs / get_config_optimization ─────────────────────────────────
+
+#[test]
+fn test_compare_configs_reports_deltas_and_winners() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [
+        (risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false), 10_000_000i128, 0i128),
+        (risk_pool_record(&env, &wasm_hash, 60_000_000, 1, false), 0i128, 0i128),
+    ];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    let cmp = client.compare_configs(&0u32, &1u32);
+    assert_eq!(cmp.a.pool_id, 0);
+    assert_eq!(cmp.b.pool_id, 1);
+    assert_eq!(cmp.credit_rate_diff, 1_000_000 - 60_000_000);
+    assert_eq!(cmp.min_lock_period_diff, 30 * 17_280 - 1);
+    assert_eq!(cmp.tvl_diff, 10_000_000);
+    assert_eq!(cmp.global_multiplier_diff, 0);
+    assert!(!cmp.same_asset);
+    assert_eq!(cmp.higher_yield, Some(1));
+    assert_eq!(cmp.lower_risk, Some(0));
+    assert!(cmp.risk_score_diff < 0);
+}
+
+#[test]
+fn test_compare_configs_rejects_invalid_requests() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [(risk_pool_record(&env, &wasm_hash, 1_000, 100, false), 1_000_000i128, 0i128)];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    assert_eq!(client.try_compare_configs(&0u32, &0u32), Err(Ok(FactoryError::DuplicatePoolId)));
+    assert_eq!(client.try_compare_configs(&0u32, &9u32), Err(Ok(FactoryError::PoolNotFound)));
+}
+
+#[test]
+fn test_config_optimization_empty_for_healthy_pool() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [(risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false), 10_000_000i128, 0i128)];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    let opt = client.get_config_optimization(&0u32);
+    assert_eq!(opt.risk_score, 0);
+    assert_eq!(opt.suggestions.len(), 0);
+}
+
+#[test]
+fn test_config_optimization_lists_every_firing_signal() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let outdated = BytesN::from_array(&env, &[9; 32]);
+    let configs = [(risk_pool_record(&env, &outdated, 60_000_000, 1, false), 0i128, 0i128)];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    let opt = client.get_config_optimization(&0u32);
+    let kinds: std::vec::Vec<OptimizationKind> = opt.suggestions.iter().map(|s| s.kind).collect();
+    assert_eq!(
+        kinds,
+        std::vec![
+            OptimizationKind::IncreaseMinLockPeriod,
+            OptimizationKind::ReduceCreditRate,
+            OptimizationKind::IncreaseTvl,
+            OptimizationKind::UpgradeWasm,
+            OptimizationKind::IncreaseInsurance,
+        ]
+    );
+    let rate = opt.suggestions.get(1).unwrap();
+    assert_eq!(rate.current, 60_000_000);
+    assert_eq!(rate.suggested, 9_999_999);
+}
+
+#[test]
+fn test_config_optimization_deprecated_pool_only_suggests_migration() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let configs = [(risk_pool_record(&env, &wasm_hash, 60_000_000, 1, true), 0i128, 0i128)];
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &configs);
+
+    let opt = client.get_config_optimization(&0u32);
+    assert_eq!(opt.suggestions.len(), 1);
+    assert_eq!(opt.suggestions.get(0).unwrap().kind, OptimizationKind::MigrateDeprecated);
+    assert_eq!(client.try_get_config_optimization(&5u32), Err(Ok(FactoryError::PoolNotFound)));
+}
+
+// ── Issue #707: get_config_history ────────────────────────────────────────────
+
+#[test]
+fn test_get_config_history_rejects_uninitialized_and_missing_pool() {
+    let (_env, uninitialized) = setup_uninitialized();
+    assert_eq!(
+        uninitialized.try_get_config_history(&0u32, &0u32, &10u32),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &[]);
+    assert_eq!(
+        client.try_get_config_history(&99u32, &0u32, &10u32),
+        Err(Ok(FactoryError::PoolNotFound))
+    );
+}
+
+#[test]
+fn test_get_config_history_returns_paginated_entries() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let record = risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false);
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &[(record, 1_000_000i128, 0i128)]);
+
+    // Initially empty when no history entries have been recorded yet.
+    let empty = client.get_config_history(&0u32, &0u32, &10u32);
+    assert_eq!(empty.total, 0);
+    assert_eq!(empty.events.len(), 0);
+
+    // Deprecating the pool records a configuration change entry.
+    client.deprecate_pool(&0u32);
+    let page = client.get_config_history(&0u32, &0u32, &10u32);
+    assert_eq!(page.total, 1);
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.events.get(0).unwrap().pool_id, 0);
+    assert_eq!(page.events.get(0).unwrap().action, symbol_short!("deprecate"));
+    assert!(page.events.get(0).unwrap().new_config.unwrap().deprecated);
+}
+
+// ── Issue #695: restore_config ────────────────────────────────────────────────
+
+#[test]
+fn test_restore_config_restores_exported_backup_and_records_history() {
+    let env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&env);
+    let initial = risk_pool_record(&env, &wasm_hash, 1_000_000, 30 * 17_280, false);
+    let (client, _) = setup_risk_fixture(&env, &wasm_hash, &[(initial.clone(), 1_000_000i128, 0i128)]);
+
+    // Take a backup via export_config, then mutate state (deprecate pool).
+    let backup = client.export_config(&0u32);
+    client.deprecate_pool(&0u32);
+    assert!(client.get_pool(&0u32).deprecated);
+
+    // Restore from backup.
+    client.restore_config(&0u32, &backup);
+    let restored = client.get_pool(&0u32);
+    assert_eq!(restored, initial);
+    assert!(!restored.deprecated);
+
+    // Verify restoration was recorded in pool configuration history.
+    let history = client.get_config_history(&0u32, &0u32, &10u32);
+    assert_eq!(history.total, 2);
+    let last_event = history.events.get(1).unwrap();
+    assert_eq!(last_event.action, symbol_short!("restored"));
+    assert!(last_event.old_config.unwrap().deprecated);
+    assert!(!last_event.new_config.unwrap().deprecated);
+}
+
+#[test]
+fn test_restore_config_rejects_invalid_backup_and_missing_pool() {
+    let (_env, uninitialized) = setup_uninitialized();
+    let dummy_env = Env::default();
+    let wasm_hash = upload_replacement_wasm(&dummy_env);
+    let valid_record = risk_pool_record(&dummy_env, &wasm_hash, 1_000_000, 30 * 17_280, false);
+    assert_eq!(
+        uninitialized.try_restore_config(&0u32, &valid_record),
+        Err(Ok(FactoryError::NotInitialized))
+    );
+
+    let (client, _) = setup_risk_fixture(&dummy_env, &wasm_hash, &[(valid_record.clone(), 0i128, 0i128)]);
+    assert_eq!(
+        client.try_restore_config(&99u32, &valid_record),
+        Err(Ok(FactoryError::PoolNotFound))
+    );
+
+    let mut bad_multiplier = valid_record.clone();
+    bad_multiplier.global_multiplier = 0;
+    assert_eq!(
+        client.try_restore_config(&0u32, &bad_multiplier),
+        Err(Ok(FactoryError::InvalidGlobalMultiplier))
+    );
+
+    let mut bad_wasm = valid_record.clone();
+    bad_wasm.wasm_hash = BytesN::from_array(&dummy_env, &[0u8; 32]);
+    assert_eq!(
+        client.try_restore_config(&0u32, &bad_wasm),
+        Err(Ok(FactoryError::InvalidWasmHash))
     );
 }

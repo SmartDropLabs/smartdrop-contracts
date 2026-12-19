@@ -28,6 +28,17 @@ Both systems can coexist within the same deployed pool instance, and users may p
 
 ---
 
+## 2a. `min_stake` applies to the resulting position (SDK note)
+
+**Integrators:** `min_stake_amount` is validated against the caller's *resulting total* (`existing + amount`), **not** against the top-up delta alone. Do not require `amount >= min_stake` on every deposit call.
+
+- A top-up **smaller** than `min_stake` succeeds when the resulting total still meets the minimum — e.g. existing `100` + top-up `450` with `min_stake = 500` → total `550`, accepted.
+- A top-up is rejected with `BelowMinimumStake` when the resulting total is still below `min_stake` — e.g. after `set_min_stake_amount` raised the floor above an existing position.
+
+The same rule applies to `lock_assets` top-ups of an existing `Position`.
+
+---
+
 ## 3. Accrual Formulas
 
 ### 3.1 Time-Locked Position Accrual (`Position`)
@@ -50,11 +61,59 @@ $$\text{Credits} = \text{credits\_banked} + (\text{effective\_stake} \times \tex
 
 Where $\Delta\text{ledgers} = \text{current\_ledger} - \text{start\_ledger}$.
 
+### 3.3 Multiplier snapshots and `migrate_multiplier`
+
+A `UserStake` stores a snapshot of the global multiplier and credit rate (`multiplier`, `credit_rate`). The snapshot is refreshed by a *checkpoint*, which runs when that user calls `stake` or `unstake` or has their boost set. A user who does none of those keeps the old snapshot, and `get_boost_config` keeps reporting the old multiplier. Accrual also only knows about the **latest** multiplier change: if the multiplier changes twice between a user's checkpoints, the stretch between the two changes is credited at the stale snapshot instead of the multiplier that was live then.
+
+`migrate_multiplier(user)` (admin only, [#688](https://github.com/SmartDropLabs/smartdrop-contracts/issues/688)) runs that same checkpoint without the user acting:
+
+- Credits accrued so far are settled under the old snapshot and banked, then the stake adopts the current multiplier and credit rate. The user's total credits at the moment of the call do not change.
+- It is idempotent: a stake that already matches the current multiplier and credit rate is left untouched and emits nothing, so a keeper can call it blindly.
+- It needs an active `UserStake`; a user with only a time-locked `Position` gets `NoActiveStake`.
+- It moves no funds, so it is allowed while the pool is paused. It is recorded in the admin action log as `mult_mig` and emits `(boost, mult_mig)` ([events](events.md)).
+- It cannot repair credits already mis-attributed by earlier changes, so operators who want exact accrual should migrate affected users (for example large stakers) **before** the next multiplier change, one `migrate_multiplier` call per user.
+
+### 3.4 Multiplier and credit-rate ceilings
+
+Sanity ceilings on the multiplier / credit-rate path (see #89). Out-of-range values are rejected with a typed error before any state change.
+
+| Constant | Value | Enforced by | Error |
+| :--- | :--- | :--- | :--- |
+| `MAX_GLOBAL_MULTIPLIER` | `1_000` | `initialize`, `set_global_multiplier` | `InvalidGlobalMultiplier` (`4`) when `multiplier == 0` or `> 1_000` |
+| `MAX_CREDIT_RATE` | `100_000_000` | `initialize`, `set_credit_rate` | `InvalidCreditRate` (`3`) when `rate <= 0` or `> 100_000_000` |
+
 ---
 
 ## 4. Emergency Withdrawals & Pause Lifecycle
 
 When unexpected market conditions, contract upgrades, or security events require pausing a pool (`pause()`), normal deposits and withdrawals (`lock_assets`, `unlock_assets`, `stake`, `unstake`) are halted to protect contract invariants.
+
+### Granular pause matrix
+
+`pause()` sets the full-pool, staking, and withdrawal pause flags. The granular
+methods `pause_staking()` and `pause_withdrawals()` set only their respective
+flags, so they can be used independently.
+
+| Operation | Full pool pause | Staking-only pause | Withdrawals-only pause |
+| :--- | :--- | :--- | :--- |
+| `lock_assets`, `stake`, `set_boost` | Blocked | Blocked | Allowed |
+| `unlock_assets`, `unstake`, `withdraw_credits` | Blocked | Allowed | Blocked |
+| `emergency_withdraw` | Allowed | Requires full pool pause | Requires full pool pause |
+
+`withdraw_credits` is a withdrawal operation: pausing staking alone does not
+block it, while `pause_withdrawals()` and `pause()` do. `emergency_withdraw`
+requires the full-pool flag set by `pause()`; either granular pause alone is
+not sufficient.
+
+### `withdraw_credits` error codes
+
+`withdraw_credits(user)` requires an active flexible `UserStake`. A time-locked `Position` alone does not satisfy it.
+
+| Error | Code | Condition |
+| :--- | :--- | :--- |
+| `NotInitialized` | `2` | The pool has not been initialized. |
+| `Paused` | `10` | Withdrawals are paused (`pause()` or `pause_withdrawals()`). |
+| `NoActiveStake` | `9` | The caller has no active `UserStake`. |
 
 - **Trigger Conditions**: `emergency_withdraw(user)` can only be executed while the pool is paused (`pool_is_paused`).
 - **User Self-Withdrawal**: Users can call `emergency_withdraw(user)` directly while the pool is paused, requiring caller authorization (`user.require_auth()`).
@@ -87,3 +146,10 @@ The `Factory` contract manages pool deployments and provides query functions to 
 - **Deterministic Resource Consumption**: Bounding the scan window per call prevents transactions from exceeding Soroban's CPU instruction (100M) and persistent storage read entry footprint budgets.
 - **Pagination**: Callers can iterate by passing `next_start_id` as `start_id` until `next_start_id == total`.
 - **Off-Chain Indexer Best Practice**: For high-volume production frontends querying across thousands of registered pools, frontends should subscribe to and index `(symbol_short!("factory"), symbol_short!("pool_crtd"))` events rather than scanning on-chain.
+
+### Locked Position Enumeration Order (`get_all_positions`)
+
+`get_all_positions(start, limit)` iterates `DataKey::LockedUsers` in **first-lock insertion order** (#816):
+- A user's address is appended when their first locked `Position` is created.
+- Topping up an existing locked position keeps its original slot unchanged.
+- Unlocking / exiting a position removes that user while preserving the relative order of all remaining locked entries (no swap-remove reordering), so callers paging from `start = 0` get deterministic ordering across active lockers.

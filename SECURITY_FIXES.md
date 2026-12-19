@@ -4,6 +4,8 @@ This document describes the fixes applied to address issues #357, #358, #363, an
 
 ## Issue #363: Transfer Success Validation in lock_assets
 
+**Shipped in:** #399
+
 ### Problem
 The `lock_assets` function calls `token::TokenClient::transfer` but doesn't explicitly validate the return value, raising concerns about silent failures.
 
@@ -36,6 +38,8 @@ token::TokenClient::new(&env, &stake_token).transfer(
 ---
 
 ## Issue #357: unlock_assets Validation Error Handling
+
+**Shipped in:** #399
 
 ### Problem
 The issue claimed that `unlock_assets` uses `assert!` calls for validation which panic instead of returning typed errors.
@@ -72,6 +76,8 @@ pub fn unlock_assets(env: Env, user: Address, amount: i128) -> Result<(), PoolEr
 ---
 
 ## Issue #358: get_credits Multiplier Usage
+
+**Shipped in:** #399
 
 ### Problem
 The issue claimed that `get_credits` uses `stake.multiplier` (stale multiplier from stake time) instead of the current `read_global_multiplier`.
@@ -110,6 +116,8 @@ After code review, **the implementation is already correct**:
 ---
 
 ## Issue #364: Test for Checkpoint with Changed Multiplier
+
+**Shipped in:** #399
 
 ### Problem
 No test verifies that checkpoint correctly uses the current global multiplier when it has changed since the user staked.
@@ -200,6 +208,8 @@ cargo test --package farming-pool
 
 ## Issue #406: vesting-wallet clawback access control
 
+**Shipped in:** #421
+
 ### Problem
 The issue reported that `clawback` in `contracts/vesting-wallet/src/lib.rs`
 "may not require proper admin authorization, allowing anyone to clawback
@@ -254,6 +264,8 @@ cargo test --package vesting-wallet test_admin_only_entry_points_require_admin_a
 
 ## Issue #398: farming-pool lock_assets reentrancy
 
+**Shipped in:** #421
+
 ### Problem
 The issue reported that `lock_assets` calls `token::transfer`, which could be
 a malicious contract that reenters the pool and manipulates state mid-transfer.
@@ -296,3 +308,5 @@ reentry traps the whole call and no partial position survives).
 
 Last Updated: 2024-01-01  
 Fixed Issues: #357, #358, #363, #364, #398 (verification + docs), #406 (audit + regression test)
+
+

@@ -20,7 +20,10 @@ pub enum PoolError {
     Paused = 10,
     /// Returned by `accept_admin` when no admin handoff is pending.
     NoPendingAdmin = 11,
-    /// Returned by `batch_add_to_whitelist` or `batch_remove_from_whitelist` when batch exceeds 50 users.
+    /// Returned by `batch_add_to_whitelist` or `batch_remove_from_whitelist`
+    /// when a batch exceeds `MAX_WHITELIST_BATCH_SIZE` (50) users. Soroban
+    /// contract errors are numeric codes and do not carry a dynamic limit
+    /// payload; clients can use the exported constant when handling this error.
     BatchTooLarge = 12,
     /// Returned when a supplied amount is zero or negative.
     InvalidAmount = 13,
@@ -30,7 +33,7 @@ pub enum PoolError {
     InsufficientBalance = 15,
     /// Returned when the minimum lock period has not elapsed yet.
     LockPeriodNotElapsed = 16,
-    /// Returned when `set_boost` receives an `allocation_pct` outside 1-100.
+    /// Returned when `set_boost` or `import_multiplier` receives an `allocation_pct` above 100.
     InvalidAllocation = 17,
     ExceedsMaxStake = 18,
     /// Returned when `set_min_lock_period` exceeds `MAX_LOCK_PERIOD`.
@@ -44,6 +47,15 @@ pub enum PoolError {
     /// crediting `amount` would leave the pool short of its own liabilities.
     /// See #458.
     TransferAmountMismatch = 21,
+    /// `rollback_multiplier` was called but there is no history entry to roll
+    /// back to (#664).
+    NoMultiplierHistory = 22,
+    /// `rollback_multiplier` was called but the current multiplier does not
+    /// match the last recorded `new_multiplier` — a concurrent change occurred
+    /// (#664).
+    MultiplierRollbackConflict = 23,
+    /// Returned when `set_boost` receives an `allocation_pct` of 0 (#817).
+    ZeroAllocation = 24,
 }
 
 /// Per-user boost configuration returned by `get_boost_config`.
@@ -216,6 +228,14 @@ pub enum DataKey {
     PeakTotalStaked,
     /// Current number of unique users with any stake or position.
     UniqueUserCount,
+    /// Cached reward multiplier per user (issue #652).
+    CachedMultiplier(Address),
+    /// User multiplier audit event counter (#679).
+    MultiplierAuditCount(Address),
+    /// User multiplier audit event by index (#679).
+    MultiplierAuditHistory(Address, u32),
+    /// Default reward multiplier for users (#685).
+    DefaultMultiplier,
 }
 
 /// Paginated response for `get_whitelisted_users`.
@@ -250,9 +270,9 @@ pub struct PoolInfo {
     pub total_banked_credits: i128,
     /// Credits distributed to all users since initialization, in stroops.
     pub total_distributed_credits: i128,
-    /// Current global credit rate.
+    /// Current global credit rate. Capped at `MAX_CREDIT_RATE` (10^8).
     pub credit_rate: i128,
-    /// Current global reward multiplier.
+    /// Current global reward multiplier. Capped at `MAX_GLOBAL_MULTIPLIER` (1_000).
     pub global_multiplier: u32,
     /// Minimum lock period in ledgers.
     pub min_lock_period: u32,
@@ -282,6 +302,114 @@ pub struct UserSummary {
     pub is_whitelisted: bool,
     /// Ledger at which the locked position unlocks (or 0 if none).
     pub unlock_ledger: u32,
+    /// Credits from the user's flexible stake that are withdrawable right now
+    /// via `withdraw_credits` — the already-banked amount plus accrual since
+    /// the last checkpoint. Zero if the user has no active flexible stake,
+    /// even if they hold historical banked credits from a closed one (#778).
+    pub pending_withdrawable_credits: i128,
+}
+
+/// Detailed breakdown of a user's current reward multiplier (#640).
+///
+/// Returned by `get_multiplier_breakdown` so clients can show how the
+/// effective rate is composed without having to replicate the arithmetic.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiplierBreakdown {
+    /// Raw stake amount the user has locked/staked.
+    pub stake_amount: i128,
+    /// Percentage of the stake the user has allocated to boosted staking (0-100).
+    pub allocation_pct: u32,
+    /// The global multiplier that applies to the allocated portion.
+    pub global_multiplier: u32,
+    /// Effective total stake used for credit computation:
+    /// `amount * (100 - alloc + alloc * global_multiplier) / 100`.
+    pub effective_stake: i128,
+    /// Per-ledger credit rate in effect for this user.
+    pub credit_rate: i128,
+    /// Total accrued credits so far (before the current ledger's accrual).
+    pub banked_credits: i128,
+}
+
+/// Portable snapshot of one user's reward-multiplier state (#697).
+///
+/// Returned by `export_multiplier` so integrators and migration tooling can
+/// read everything that determines a user's multiplier in a single call.
+/// Every field is a plain value, so the record can be serialised off-chain and
+/// compared against a later export.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiplierData {
+    pub user: Address,
+    /// Contract schema version the export was taken under.
+    pub schema_version: u32,
+    /// Ledger sequence at which the export was read.
+    pub exported_at_ledger: u32,
+    /// Pool-wide multiplier currently in force.
+    pub global_multiplier: u32,
+    /// Multiplier snapshotted on the user's stake at its last checkpoint, or
+    /// the current global multiplier when the user has no stake.
+    pub stake_multiplier: u32,
+    /// Percentage of the stake allocated to boosted staking (0-100).
+    pub allocation_pct: u32,
+    /// Stake-size tier multiplier in percent (#616).
+    pub tier_multiplier_pct: u32,
+    /// Raw staked (or locked) amount.
+    pub stake_amount: i128,
+    /// `amount * (100 - alloc + alloc * global_multiplier) / 100`.
+    pub effective_stake: i128,
+    /// Per-ledger credit rate in effect for this user.
+    pub credit_rate: i128,
+    /// Credits banked so far, before the current ledger's accrual.
+    pub banked_credits: i128,
+    /// Whether the user has an active stake or locked position.
+    pub has_active_stake: bool,
+}
+
+/// Read-only advice on how `user` could raise their reward multiplier,
+/// returned by `get_multiplier_optimization`.
+///
+/// Every "optimal" figure is a projection computed with the pool's live
+/// parameters; nothing here is applied automatically. Boost allocation is
+/// admin-set via `set_boost`, a stale multiplier snapshot is refreshed via the
+/// admin-only `migrate_multiplier`, and the stake-size tier moves only when the
+/// user stakes more.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiplierOptimization {
+    pub user: Address,
+    /// Whether the user has a flexible stake or a time-locked position.
+    pub has_active_stake: bool,
+    /// Whether boost applies to the user. Only a flexible `UserStake` can be
+    /// boosted; a time-locked `Position` accrues at `amount * credit_rate`.
+    pub boost_eligible: bool,
+    /// Raw staked (or locked) amount.
+    pub stake_amount: i128,
+    /// Current boost allocation (0-100).
+    pub allocation_pct: u32,
+    /// Allocation that maximises accrual at the live global multiplier: 100
+    /// when the multiplier is above 1x, otherwise the current allocation
+    /// (boost has no effect at 1x). 0 when the user is not boost-eligible.
+    pub optimal_allocation_pct: u32,
+    /// Pool-wide multiplier currently in force.
+    pub global_multiplier: u32,
+    /// Multiplier snapshotted on the user's stake, used for current accrual.
+    pub stake_multiplier: u32,
+    /// True when the stake's snapshot multiplier or credit rate lags the live
+    /// pool values, so `migrate_multiplier` would change future accrual.
+    pub needs_migration: bool,
+    /// Current stake-size tier multiplier in percent (#616).
+    pub tier_multiplier_pct: u32,
+    /// Tier multiplier of the next stake-size band, or the current one when
+    /// already in the top band.
+    pub next_tier_multiplier_pct: u32,
+    /// Extra stake needed to reach the next band; 0 when already at the top.
+    pub additional_stake_for_next_tier: i128,
+    /// Credits accrued per ledger with the user's current settings.
+    pub current_credits_per_ledger: i128,
+    /// Credits per ledger with the optimal allocation, the live multiplier and
+    /// the live credit rate (stake amount unchanged).
+    pub optimal_credits_per_ledger: i128,
 }
 
 // ─── History / audit trail types ─────────────────────────────────────────────
@@ -322,7 +450,8 @@ pub struct StakeEvent {
 pub struct AdminActionEvent {
     /// What was changed: "credit_rate", "multiplier", "pause", "unpause",
     /// "min_lock", "min_stake", "upgrade", "admin_transfer", "migrate",
-    /// "whitelist_enable", "whitelist_disable", "recover_credits"
+    /// "whitelist_enable", "whitelist_disable", "recover_credits", "mult_mig"
+    /// (`migrate_multiplier`)
     pub action: soroban_sdk::Symbol,
     pub admin: Address,
     pub ledger: u32,
@@ -394,6 +523,25 @@ pub struct GlobalMultiplierHistoryPage {
     pub total: u32,
 }
 
+/// A single user multiplier change event for audit trail (#679).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiplierAuditEntry {
+    pub user: Address,
+    pub old_multiplier: u32,
+    pub new_multiplier: u32,
+    pub ledger: u32,
+}
+
+/// Paginated response for user multiplier audit queries (#679).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct MultiplierAuditPage {
+    pub events: Vec<MultiplierAuditEntry>,
+    pub total: u32,
+}
+
+
 // ── Feature 1: User Activity Tracking (Issue #554) ─────────────────────────
 
 /// User activity summary returned by `get_user_activity`.
@@ -460,4 +608,46 @@ pub struct PoolAnalytics {
     pub unique_user_count: u32,
     /// Pool TVL turnover ratio (total_deposits / total_staked).
     pub tvl_ratio: u64,
+}
+
+/// Leaderboard entry for top stakers returned by `get_leaderboard`.
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LeaderboardEntry {
+    /// The staker's address.
+    pub staker: Address,
+    /// Total stake balance held by this staker.
+    pub stake_balance: i128,
+    /// Rank position in the leaderboard.
+    pub rank: u32,
+}
+
+/// Detailed transparency breakdown of reward multiplier calculations (#676).
+///
+/// Returned by `get_multiplier_transparency` so users can see exactly how
+/// their effective reward rate is computed, including all intermediate values
+/// and the final multiplier applied.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transparency {
+    /// User's address
+    pub user: Address,
+    /// Raw stake or locked amount
+    pub stake_amount: i128,
+    /// Boost allocation percentage (0-100)
+    pub allocation_pct: u32,
+    /// Global multiplier applied to allocated stake
+    pub global_multiplier: u32,
+    /// Stake multiplier snapshot from user's position
+    pub stake_multiplier: u32,
+    /// Per-ledger credit rate in effect
+    pub credit_rate: i128,
+    /// Effective stake used for credit computation
+    pub effective_stake: i128,
+    /// Credits earned per ledger at current rates
+    pub credits_per_ledger: i128,
+    /// Total banked credits
+    pub banked_credits: i128,
+    /// Formula breakdown as a human-readable string
+    pub calculation_breakdown: soroban_sdk::String,
 }
