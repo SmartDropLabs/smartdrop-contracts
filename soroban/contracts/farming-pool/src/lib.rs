@@ -2621,6 +2621,13 @@ impl FarmingPool {
         Ok(())
     }
 
+    /// Return `user`'s boost configuration.
+    ///
+    /// The `Option` is the public return shape, but an initialized pool
+    /// always yields `Some`: before `set_boost` has been called there is no
+    /// stored config and the value is synthesized from defaults —
+    /// `allocation_pct` of `0`, and `multiplier` taken from the user's stake
+    /// snapshot when they have one, otherwise the current global multiplier.
     pub fn get_boost_config(env: Env, user: Address) -> Result<Option<BoostConfig>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);

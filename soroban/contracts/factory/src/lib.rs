@@ -2478,6 +2478,9 @@ impl Factory {
     /// docs for the conversion and its failure modes.
     ///
     /// Returns `NotInitialized` if the factory has not been initialized.
+    /// On success the return value is the new pool's ID as a `u32` — the same
+    /// value published as `pool_id` in the `pool_crtd` event — not a `u64`.
+    /// IDs are assigned monotonically from `0`.
     /// The pool's admin is fixed to this factory's admin *at creation time*.
     /// A later `transfer_admin` on the factory does not retroactively change
     /// any already-deployed pool's admin — each pool is administered
