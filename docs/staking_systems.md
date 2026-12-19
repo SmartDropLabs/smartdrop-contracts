@@ -105,6 +105,16 @@ block it, while `pause_withdrawals()` and `pause()` do. `emergency_withdraw`
 requires the full-pool flag set by `pause()`; either granular pause alone is
 not sufficient.
 
+### `withdraw_credits` error codes
+
+`withdraw_credits(user)` requires an active flexible `UserStake`. A time-locked `Position` alone does not satisfy it.
+
+| Error | Code | Condition |
+| :--- | :--- | :--- |
+| `NotInitialized` | `2` | The pool has not been initialized. |
+| `Paused` | `10` | Withdrawals are paused (`pause()` or `pause_withdrawals()`). |
+| `NoActiveStake` | `9` | The caller has no active `UserStake`. |
+
 - **Trigger Conditions**: `emergency_withdraw(user)` can only be executed while the pool is paused (`pool_is_paused`).
 - **User Self-Withdrawal**: Users can call `emergency_withdraw(user)` directly while the pool is paused, requiring caller authorization (`user.require_auth()`).
 - **Atomic Exit**: All locked tokens in `Position` and staked tokens in `UserStake` are transferred back to the user in a single atomic transaction.
