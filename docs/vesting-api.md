@@ -76,7 +76,7 @@ clients already decoding it keep working. New consumers should prefer
 | `release_all()` | `beneficiary` | Convenience alias for `release()`. |
 | `revoke()` | `admin` | Only when `revocable` and not already revoked. |
 | `emergency_withdraw()` | `admin` | Break-glass: drains the raw balance and marks the schedule revoked. |
-| `transfer_beneficiary(...)` | `admin` | Rejects the zero address. |
+| `transfer_beneficiary(...)` | `admin` and current `beneficiary` | Both must authorize the change; rejects the zero address. |
 | `update_vesting_schedule(...)` | `admin` | Changes ledger dates only; cannot reduce vested rights or change the beneficiary, token, amount, or revocability. |
 | `accelerate_vesting(new_end_time)` | `admin` | Moves the end earlier while keeping it after the cliff; the argument is a ledger sequence, not a Unix timestamp. |
 | `transfer_admin(...)` | `admin` | Current admin only. |
@@ -153,8 +153,16 @@ emits nothing, so an indexer never records a release that did not happen.
 | Field | Rust Type | Description |
 | :--- | :--- | :--- |
 | `beneficiary` | `Address` | Address that received the tokens. |
-| `releasable` | `i128` | Amount transferred by **this** call. |
-| `released_total` | `i128` | Cumulative released total **after** this call. |
+| `releasable` | `i128` | Per-release amount transferred by **this** call. |
+| `released_total` | `i128` | Cumulative total released **after** this call (per-release amounts summed so far). |
+
+**Cumulative vs per-release amount.** The payload carries two amounts with
+different semantics: `releasable` is the per-release amount — what this single
+call transferred — while `released_total` is the cumulative total, the running
+sum of every release through this call. For a 1000-token schedule, a first
+release of 500 emits `(beneficiary, 500, 500)` and a later release of 250
+emits `(beneficiary, 250, 750)`. Use `releasable` for per-call amounts and
+`released_total` for progress; do not sum `releasable` yourself.
 
 > The third field (`released_total`) is part of the published payload.
 > `docs/events.md` previously listed only two fields; the tuple has always had
@@ -208,7 +216,11 @@ Emitted by `transfer_admin`.
 Emitted when the administrator transfers beneficiary rights.
 
 * **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("ben_xfr"))`
-* **Payload:** `(old_beneficiary: Address, new_beneficiary: Address)`
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `old_beneficiary` | `Address` | Beneficiary before the transfer. |
+| `new_beneficiary` | `Address` | Beneficiary after the transfer. |
 
 ### `sched_upd` and `vest_acc`
 
@@ -261,9 +273,17 @@ the `VestingOverview` fields above.
 ## Errors
 
 `VestingError`: `AlreadyInitialized` (1), `NotInitialized` (2), `NotRevocable` (3),
-`AlreadyRevoked` (4), `Unauthorized` (5), `TotalAmountTooLarge` (6), `ArithmeticOverflow` (7),
-`InvalidInput` (8), `InsufficientBalance` (9), `TreasuryNotConfigured` (10), `InvalidAmount` (11),
-`InvalidSchedule` (12, a schedule longer than 365 days; see [Schedule limits](#schedule-limits)).
+`AlreadyRevoked` (4, returned by `revoke()` when called a second time on a
+schedule that is already revoked), `Unauthorized` (5), `TotalAmountTooLarge` (6),
+`ArithmeticOverflow` (7), `InvalidInput` (8), `InsufficientBalance` (9),
+`TreasuryNotConfigured` (10), `InvalidAmount` (11), `InvalidSchedule` (12, a
+schedule longer than 365 days; see [Schedule limits](#schedule-limits)).
+
+`released_amount` always reflects only tokens actually transferred by
+`release()`/`release_all()`/`migrate_schedule` — it is never adjusted by
+`revoke()` or `emergency_withdraw()`. `vested_amount` and `releasable`, by
+contrast, freeze at the vested amount captured at revoke time (or 0 after
+`emergency_withdraw`), per `test_vested_amount_frozen_after_revoke`.
 
 ## Deployment caveat
 

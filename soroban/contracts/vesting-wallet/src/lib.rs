@@ -699,7 +699,10 @@ impl VestingWallet {
     pub fn releasable(env: Env) -> Result<i128, VestingError> {
         require_initialized(&env)?;
         bump_instance(&env);
-        Ok(compute_vested(&env)? - get_released(&env))
+        // Clamp like `get_vesting_overview.releasable_amount` (#834): after
+        // `emergency_withdraw` or `revoke` freezes vested below what was
+        // already released, an unclamped subtraction returns nonsense.
+        Ok(compute_vested(&env)?.saturating_sub(get_released(&env)).max(0))
     }
 
     /// Return whether the vesting schedule is revocable by admin.
@@ -1127,18 +1130,21 @@ impl VestingWallet {
         Ok(amount)
     }
 
-    /// Transfer beneficiary rights to `new_beneficiary`. Admin must authorise.
+    /// Transfer beneficiary rights to `new_beneficiary`. Both the admin and
+    /// current beneficiary must authorise.
     ///
-    /// #405 — the same zero-address check as `initialize` applies here: the
-    /// admin cannot hand the schedule to an address that can never call
-    /// `release`, which would strand the remaining vested amount.
+    /// #405 — the same zero-address check as `initialize` applies here to
+    /// avoid stranding the remaining vested amount at an address that cannot
+    /// call `release`.
     pub fn transfer_beneficiary(env: Env, new_beneficiary: Address) -> Result<(), VestingError> {
         require_initialized(&env)?;
         if new_beneficiary == zero_address(&env) {
             return Err(VestingError::InvalidInput);
         }
         let admin = get_admin(&env);
+        let beneficiary = get_beneficiary(&env);
         admin.require_auth();
+        beneficiary.require_auth();
         bump_instance(&env);
 
         let old_schedule = current_schedule(&env);

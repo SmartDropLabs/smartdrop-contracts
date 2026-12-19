@@ -28,6 +28,17 @@ Both systems can coexist within the same deployed pool instance, and users may p
 
 ---
 
+## 2a. `min_stake` applies to the resulting position (SDK note)
+
+**Integrators:** `min_stake_amount` is validated against the caller's *resulting total* (`existing + amount`), **not** against the top-up delta alone. Do not require `amount >= min_stake` on every deposit call.
+
+- A top-up **smaller** than `min_stake` succeeds when the resulting total still meets the minimum — e.g. existing `100` + top-up `450` with `min_stake = 500` → total `550`, accepted.
+- A top-up is rejected with `BelowMinimumStake` when the resulting total is still below `min_stake` — e.g. after `set_min_stake_amount` raised the floor above an existing position.
+
+The same rule applies to `lock_assets` top-ups of an existing `Position`.
+
+---
+
 ## 3. Accrual Formulas
 
 ### 3.1 Time-Locked Position Accrual (`Position`)
@@ -62,11 +73,47 @@ A `UserStake` stores a snapshot of the global multiplier and credit rate (`multi
 - It moves no funds, so it is allowed while the pool is paused. It is recorded in the admin action log as `mult_mig` and emits `(boost, mult_mig)` ([events](events.md)).
 - It cannot repair credits already mis-attributed by earlier changes, so operators who want exact accrual should migrate affected users (for example large stakers) **before** the next multiplier change, one `migrate_multiplier` call per user.
 
+### 3.4 Multiplier and credit-rate ceilings
+
+Sanity ceilings on the multiplier / credit-rate path (see #89). Out-of-range values are rejected with a typed error before any state change.
+
+| Constant | Value | Enforced by | Error |
+| :--- | :--- | :--- | :--- |
+| `MAX_GLOBAL_MULTIPLIER` | `1_000` | `initialize`, `set_global_multiplier` | `InvalidGlobalMultiplier` (`4`) when `multiplier == 0` or `> 1_000` |
+| `MAX_CREDIT_RATE` | `100_000_000` | `initialize`, `set_credit_rate` | `InvalidCreditRate` (`3`) when `rate <= 0` or `> 100_000_000` |
+
 ---
 
 ## 4. Emergency Withdrawals & Pause Lifecycle
 
 When unexpected market conditions, contract upgrades, or security events require pausing a pool (`pause()`), normal deposits and withdrawals (`lock_assets`, `unlock_assets`, `stake`, `unstake`) are halted to protect contract invariants.
+
+### Granular pause matrix
+
+`pause()` sets the full-pool, staking, and withdrawal pause flags. The granular
+methods `pause_staking()` and `pause_withdrawals()` set only their respective
+flags, so they can be used independently.
+
+| Operation | Full pool pause | Staking-only pause | Withdrawals-only pause |
+| :--- | :--- | :--- | :--- |
+| `lock_assets`, `stake`, `set_boost` | Blocked | Blocked | Allowed |
+| `unlock_assets`, `unstake`, `withdraw_credits` | Blocked | Allowed | Blocked |
+| `emergency_withdraw` | Allowed | Requires full pool pause | Requires full pool pause |
+
+`withdraw_credits` is a withdrawal operation: pausing staking alone does not
+block it, while `pause_withdrawals()` and `pause()` do. `emergency_withdraw`
+requires the full-pool flag set by `pause()`; either granular pause alone is
+not sufficient.
+
+### `withdraw_credits` error codes
+
+`withdraw_credits(user)` requires an active flexible `UserStake`. A time-locked `Position` alone does not satisfy it.
+
+| Error | Code | Condition |
+| :--- | :--- | :--- |
+| `NotInitialized` | `2` | The pool has not been initialized. |
+| `Paused` | `10` | Withdrawals are paused (`pause()` or `pause_withdrawals()`). |
+| `NoActiveStake` | `9` | The caller has no active `UserStake`. |
 
 - **Trigger Conditions**: `emergency_withdraw(user)` can only be executed while the pool is paused (`pool_is_paused`).
 - **User Self-Withdrawal**: Users can call `emergency_withdraw(user)` directly while the pool is paused, requiring caller authorization (`user.require_auth()`).
@@ -91,6 +138,40 @@ The flexible `UserStake` system deliberately does **not** enforce a lock period 
 ## 5. Factory Registry & Scan Gas Economics
 
 The `Factory` contract manages pool deployments and provides query functions to locate pools by staking asset:
+
+```
+                     +------------------------------------+
+                     |              Factory               |
+                     |------------------------------------|
+                     | create_pool(...)  -> pool_id       |
+                     | create_pools_batch(...)            |
+                     | stores PoolRecord per pool         |
+                     | emits (factory, pool_crtd)         |
+                     +-----------------+------------------+
+                                       |
+                                       |  deploys pool WASM
+                                       |  and calls initialize()
+                                       |  (one pool per create_pool)
+                 +---------------------+---------------------+
+                 |                     |                     |
+                 v                     v                     v
+          +--------------+      +--------------+      +--------------+
+          |  FarmingPool |      |  FarmingPool |      |  FarmingPool |
+          |  pool_id = 1 |      |  pool_id = 2 |      |  pool_id = N |
+          +--------------+      +--------------+      +--------------+
+                 ^                     ^                     ^
+                 |                     |                     |
+                 +---------------------+---------------------+
+                                       |
+                    queried back through the factory:
+                    get_pool / list_pools
+                    get_pools_by_asset / get_pools_by_asset_range
+                    get_pools_by_admin
+```
+
+The factory creates pools; each `create_pool` call deploys one `FarmingPool`
+from the configured pool WASM hash, initializes it, and records it in the
+factory registry under a monotonically increasing `pool_id`.
 
 - `get_pools_by_asset(asset, start_id, limit)`: Scans up to `MAX_POOL_SCAN_PER_CALL` (200) pool IDs per invocation.
 - `get_pools_by_asset_range(asset, start_id, scan_limit, limit)`: Allows callers to specify a custom scan window `scan_limit` (capped at 200).
