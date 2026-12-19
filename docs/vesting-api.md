@@ -161,11 +161,22 @@ Emitted by `transfer_admin`.
 | `old_admin` | `Address` | The outgoing administrator. |
 | `new_admin` | `Address` | The incoming administrator. |
 
-## Errors
+## Appendix: `VestingError` codes
 
-`VestingError`: `AlreadyInitialized`, `NotInitialized`, `NotRevocable`,
-`AlreadyRevoked`, `Unauthorized`, `TotalAmountTooLarge`, `ArithmeticOverflow`,
-`InvalidInput`.
+All typed errors the wallet can return, in one table. The code column is the
+`#[contracterror]` discriminant clients match on.
+
+| Code | Variant | Raised by |
+| ---: | :--- | :--- |
+| 1 | `AlreadyInitialized` | `initialize` on a wallet that already holds a schedule. |
+| 2 | `NotInitialized` | Any entry point before `initialize`. |
+| 3 | `NotRevocable` | `revoke` when the schedule was created with `revocable = false`. |
+| 4 | `AlreadyRevoked` | `revoke` when the schedule has already been revoked. |
+| 5 | `Unauthorized` | Declared on the enum but not raised by any entry point; caller-auth failures surface as Soroban auth errors. |
+| 6 | `TotalAmountTooLarge` | `initialize` when `total_amount` exceeds the cap or `total_amount * (end - start)` overflows `i128`. |
+| 7 | `ArithmeticOverflow` | Overflow in the vested-amount computation. |
+| 8 | `InvalidInput` | Zero-address `beneficiary` on `initialize`, or `transfer_beneficiary` to the zero address. |
+| 9 | `InsufficientBalance` | `release` when the wallet's token balance is below the releasable amount. |
 
 ## Deployment caveat
 
