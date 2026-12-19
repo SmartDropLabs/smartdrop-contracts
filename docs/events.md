@@ -126,6 +126,18 @@ Emitted by `unlock_assets` when a user withdraws assets from the pool.
 | `credits_earned` | `i128` | The credits accrued and checkpointed during this unlock call (i.e. the delta since the previous checkpoint). |
 | `total_credits` | `i128` | The user's checkpointed total credit balance at the time of withdrawal. |
 
+### `chkpt`
+Emitted by the internal credit checkpoint when accrued credits are banked — from `stake`, `unstake`, `lock_assets`, `unlock_assets`, `withdraw_credits`, `emergency_withdraw`, `set_boost`, and `migrate_multiplier`. Only emitted when the accrued delta is greater than 0.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("chkpt"))`
+* **Payload Structure (tuple order):**
+
+| Field | Rust Type | Description |
+| :--- | :--- | :--- |
+| `user` | `Address` | The user whose stake or position was checkpointed. |
+| `accrued` | `i128` | Credits accrued since the previous checkpoint and banked by this call. |
+| `total` | `i128` | The user's banked credit total after this checkpoint (`UserStake.credits_banked` or `Position.total_credits`). |
+
 ### `paused`
 Emitted by `pause`.
 
@@ -149,6 +161,18 @@ Emitted by `emergency_withdraw` (user-authorized, requires the pool to be paused
 | `admin` | `Address` | The pool admin address at the time of the emergency exit. |
 | `user` | `Address` | The user whose funds were returned. |
 | `total_returned` | `i128` | Combined amount returned across both the `Position` and `UserStake` records. |
+
+### `adm_prop`
+Emitted by `propose_admin` when an admin handoff is proposed.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("adm_prop"))`
+* **Payload Structure (tuple order):** `(current_admin: Address, proposed_admin: Address)`.
+
+### `adm_cnl`
+Emitted by `propose_admin` when an existing handoff is overwritten or cancelled by proposing the current admin. No cancellation event is emitted when there is no pending handoff.
+
+* **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("pool"), symbol_short!("adm_cnl"))`
+* **Payload Structure (tuple order):** `(current_admin: Address, cancelled_admin: Address)`.
 
 ### `adm_xfr`
 Emitted by `transfer_admin` when the pool admin is rotated.
@@ -247,6 +271,9 @@ Emitted by `initialize` when the vesting schedule is created.
 
 ### `released`
 Emitted by `release` (and by `release_all`) whenever a nonzero amount is transferred to the beneficiary. A call with nothing to release emits nothing.
+`released_total` is the cumulative amount released after this call, not the
+amount transferred by this call; indexers can use it directly as the running
+total.
 
 * **Topics:** `(Symbol, Symbol)` -> `(symbol_short!("vest"), symbol_short!("released"))`
 * **Payload Structure (tuple order):**
@@ -279,6 +306,10 @@ Emitted when the administrator transfers beneficiary rights.
 | `old_beneficiary` | `Address` | Beneficiary before the transfer. |
 | `new_beneficiary` | `Address` | Beneficiary after the transfer. |
 
+The old/new beneficiary field names are `old_beneficiary` (first tuple
+element) and `new_beneficiary` (second), so indexers can label both ends of
+the transfer directly from the payload rather than inferring direction.
+
 ### `sched_upd` and `vest_acc`
 Emitted after a successful vesting-date update or acceleration, respectively. Both carry the
 resulting `VestingSchedule` as the payload.
@@ -297,8 +328,9 @@ Emitted by `revoke` (admin-only, requires `revocable = true` and not already rev
 | Field | Rust Type | Description |
 | :--- | :--- | :--- |
 | `admin` | `Address` | The admin address that executed the revocation. |
+| `beneficiary` | `Address` | The schedule's beneficiary at revocation time. |
 | `vested` | `i128` | The total amount vested (and still claimable by the beneficiary) as of the revocation ledger. |
-| `unvested` | `i128` | The unvested remainder returned to admin immediately. |
+| `unvested` | `i128` | The unvested remainder returned to the original funder. |
 
 ### `adm_xfr`
 Emitted by `transfer_admin` when the vesting wallet admin is rotated.

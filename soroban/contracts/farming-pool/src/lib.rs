@@ -6,6 +6,7 @@ mod mock_fee_token;
 #[cfg(test)]
 mod mock_reentrant_token;
 mod types;
+mod whitelist_limits;
 
 use soroban_sdk::{
     contract, contractimpl, symbol_short, token, Address, BytesN, Env, Executable, Vec,
@@ -22,6 +23,7 @@ pub use types::{
     MultiplierBreakdown, MultiplierData, MultiplierOptimization, PoolError, PoolInfo,
     Transparency, UserSummary,
 };
+pub use whitelist_limits::MAX_WHITELIST_BATCH_SIZE;
 
 // Expose compiled WASM bytes so sibling crates (e.g. `factory`) can upload the
 // real farming-pool contract in their integration tests via:
@@ -1062,17 +1064,17 @@ fn compute_credits(
     multiplier: u32,
     credit_rate: i128,
     ledgers_elapsed: u32,
-) -> i128 {
+) -> Result<i128, PoolError> {
     let base = compute_total_stake(amount, allocation_pct, multiplier)
         .checked_mul(credit_rate)
         .and_then(|t| t.checked_mul(ledgers_elapsed as i128))
-        .expect("credits arithmetic overflow");
+        .ok_or(PoolError::InvalidCreditRate)?;
     base.checked_mul(get_tier_multiplier(amount) as i128)
-        .expect("credits arithmetic overflow")
-        / 100
+        .ok_or(PoolError::InvalidCreditRate)
+        .map(|result| result / 100)
 }
 
-fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: u32) -> i128 {
+fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: u32) -> Result<i128, PoolError> {
     let allocation_pct = get_user_boost(env, user).unwrap_or(0);
     let current_multiplier = read_global_multiplier(env);
     let change_ledger = read_global_multiplier_change_ledger(env);
@@ -1095,19 +1097,21 @@ fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: 
         .saturating_sub(change_ledger)
         .min(elapsed_since_start.saturating_sub(pre_change_elapsed));
 
-    compute_credits(
+    let pre_credits = compute_credits(
         stake.amount,
         allocation_pct,
         stake.multiplier,
         stake.credit_rate,
         pre_change_elapsed,
-    ) + compute_credits(
+    )?;
+    let post_credits = compute_credits(
         stake.amount,
         allocation_pct,
         current_multiplier,
         stake.credit_rate,
         post_change_elapsed,
-    )
+    )?;
+    Ok(pre_credits + post_credits)
 }
 
 /// Snapshot the user's current credit accrual and adopt the latest global
@@ -1140,7 +1144,7 @@ fn compute_stake_accrual(env: &Env, user: &Address, stake: &UserStake, current: 
 /// Emits `(symbol_short!("pool"), symbol_short!("chkpt"))` when accrued > 0.
 fn checkpoint(env: &Env, user: &Address, stake: &mut UserStake) {
     let current = env.ledger().sequence();
-    let accrued = compute_stake_accrual(env, user, stake, current);
+    let accrued = compute_stake_accrual(env, user, stake, current).unwrap_or(0);
     stake.credits_banked += accrued;
     add_total_credits(env, accrued);
     add_total_distributed_credits(env, accrued);
@@ -1172,7 +1176,7 @@ fn checkpoint(env: &Env, user: &Address, stake: &mut UserStake) {
 fn checkpoint_position(env: &Env, user: &Address, position: &mut Position) {
     let current = env.ledger().sequence();
     let elapsed = current.saturating_sub(position.checkpoint_ledger);
-    let delta = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
+    let delta = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed).unwrap_or(0);
     position.total_credits += delta;
     add_total_credits(env, delta);
     add_total_distributed_credits(env, delta);
@@ -1292,14 +1296,31 @@ impl FarmingPool {
     /// Proposing the current admin cancels any pending handoff. A new proposal
     /// also overwrites an existing pending handoff.
     /// Emits `("pool", "adm_prop")` with `(current_admin, proposed_admin)`.
+    /// Overwriting or cancelling an existing handoff also emits
+    /// `("pool", "adm_cnl")` with `(current_admin, cancelled_admin)`.
     pub fn propose_admin(env: Env, new_admin: Address) -> Result<(), PoolError> {
         let current = get_admin(&env)?;
         current.require_auth();
         bump_instance(&env);
 
+        let pending: Option<Address> = env.storage().instance().get(&DataKey::PendingAdmin);
         if new_admin == current {
             env.storage().instance().remove(&DataKey::PendingAdmin);
+            if let Some(cancelled_admin) = pending {
+                env.events().publish(
+                    (symbol_short!("pool"), symbol_short!("adm_cnl")),
+                    (current.clone(), cancelled_admin),
+                );
+            }
         } else {
+            if let Some(cancelled_admin) = pending {
+                if cancelled_admin != new_admin {
+                    env.events().publish(
+                        (symbol_short!("pool"), symbol_short!("adm_cnl")),
+                        (current.clone(), cancelled_admin),
+                    );
+                }
+            }
             env.storage()
                 .instance()
                 .set(&DataKey::PendingAdmin, &new_admin);
@@ -1627,6 +1648,9 @@ impl FarmingPool {
         Ok(())
     }
 
+    /// Unlocks staked assets and emits `(user, amount, credits_earned,
+    /// total_credits)` (#842). `credits_earned` is the accrued delta of the
+    /// user's position; `total_credits` matches `total_credits_earned(user)`.
     pub fn unlock_assets(env: Env, user: Address, amount: i128) -> Result<(), PoolError> {
         user.require_auth();
         require_initialized(&env)?;
@@ -1710,7 +1734,7 @@ impl FarmingPool {
 
         let current_ledger = env.ledger().sequence();
         let elapsed = current_ledger.saturating_sub(position.checkpoint_ledger);
-        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
+        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)?;
 
         // Apply a 50% lock bonus when the position is still within its lock
         // period (#607). This aligns the display credit value with the economic
@@ -1728,7 +1752,9 @@ impl FarmingPool {
 
     /// Return current accrued credits for a user's time-locked `Position`.
     ///
-    /// Alias for `calculate_credits` providing explicit system-specific naming.
+    /// Alias for `calculate_credits` with explicit naming for the `Position`
+    /// system. For flexible `UserStake` credits use `get_stake_credits`; for
+    /// credits combined across both systems use `get_credits`.
     pub fn get_position_credits(env: Env, user: Address) -> Result<i128, PoolError> {
         Self::calculate_credits(env, user)
     }
@@ -1821,6 +1847,12 @@ impl FarmingPool {
         })
     }
 
+    /// Return the current view of a user's active time-locked `Position`,
+    /// including credits accrued through the current ledger.
+    ///
+    /// This returns the position record, not a `UserStake`; use `get_stake`
+    /// for the flexible staking system. For a scalar position credit balance
+    /// use `get_position_credits`, or `get_credits` for both systems combined.
     pub fn get_user_position(env: Env, user: Address) -> Result<Option<Position>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -1829,7 +1861,7 @@ impl FarmingPool {
         };
         let current = env.ledger().sequence();
         let elapsed = current.saturating_sub(position.checkpoint_ledger);
-        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
+        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)?;
         position.total_credits += accrued;
         position.checkpoint_ledger = current;
         position.credit_rate = read_credit_rate(&env);
@@ -2210,11 +2242,12 @@ impl FarmingPool {
         Ok(ListWhitelistedResponse { users: page, total })
     }
 
-    /// Admin: batch add multiple `users` to the whitelist. Capped at 50 addresses per call. Admin must authorise.
+    /// Admin: batch add multiple `users` to the whitelist. Capped at
+    /// `MAX_WHITELIST_BATCH_SIZE` addresses per call. Admin must authorise.
     pub fn batch_add_to_whitelist(env: Env, users: Vec<Address>) -> Result<(), PoolError> {
         require_initialized(&env)?;
         get_admin(&env)?.require_auth();
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         bump_instance(&env);
@@ -2233,7 +2266,8 @@ impl FarmingPool {
         Ok(())
     }
 
-    /// Admin: batch remove multiple `users` from the whitelist. Capped at 50 addresses per call. Admin must authorise.
+    /// Admin: batch remove multiple `users` from the whitelist. Capped at
+    /// `MAX_WHITELIST_BATCH_SIZE` addresses per call. Admin must authorise.
     ///
     /// Mirrors `batch_add_to_whitelist` so admins who need to revoke many
     /// users do not have to issue one `remove_from_whitelist` call per user,
@@ -2241,7 +2275,7 @@ impl FarmingPool {
     pub fn batch_remove_from_whitelist(env: Env, users: Vec<Address>) -> Result<(), PoolError> {
         require_initialized(&env)?;
         get_admin(&env)?.require_auth();
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         bump_instance(&env);
@@ -2587,6 +2621,13 @@ impl FarmingPool {
         Ok(())
     }
 
+    /// Return `user`'s boost configuration.
+    ///
+    /// The `Option` is the public return shape, but an initialized pool
+    /// always yields `Some`: before `set_boost` has been called there is no
+    /// stored config and the value is synthesized from defaults —
+    /// `allocation_pct` of `0`, and `multiplier` taken from the user's stake
+    /// snapshot when they have one, otherwise the current global multiplier.
     pub fn get_boost_config(env: Env, user: Address) -> Result<Option<BoostConfig>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -2902,7 +2943,10 @@ impl FarmingPool {
 
     /// Return current accrued credits specifically for a user's `UserStake` (boost/continuous staking system).
     ///
-    /// Includes both live accrual for the active stake and banked stake credits from previous withdrawals.
+    /// Includes live accrual for the active `UserStake` and its checkpointed
+    /// credits. For the time-locked `Position` system use
+    /// `get_position_credits`; for a detailed stake record use `get_stake`,
+    /// and for credits across both systems use `get_credits`.
     pub fn get_stake_credits(env: Env, user: Address) -> Result<i128, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -2910,8 +2954,9 @@ impl FarmingPool {
 
         let stake_credits = get_user_stake(&env, &user)
             .map(|stake| {
-                stake.credits_banked
-                    + compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                    .map(|accrual| stake.credits_banked + accrual)
+                    .unwrap_or(stake.credits_banked)
             })
             .unwrap_or(0);
 
@@ -2934,15 +2979,17 @@ impl FarmingPool {
                     .ledger()
                     .sequence()
                     .saturating_sub(position.checkpoint_ledger);
-                let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
-                position.total_credits + accrued
+                compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)
+                    .map(|accrued| position.total_credits + accrued)
+                    .unwrap_or(position.total_credits)
             })
             .unwrap_or(0);
 
         let stake_credits = get_user_stake(&env, &user)
             .map(|stake| {
-                stake.credits_banked
-                    + compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                    .map(|accrual| stake.credits_banked + accrual)
+                    .unwrap_or(stake.credits_banked)
             })
             .unwrap_or(0);
 
@@ -2997,8 +3044,8 @@ impl FarmingPool {
     /// This total covers only the flexible/boost staking system (`UserStake`).
     /// A user who also holds a locked `Position`, or who has credits carried
     /// over from a prior `emergency_withdraw`, has additional balances not
-    /// reflected here — use `get_credits` for the fully merged total across
-    /// all systems.
+    /// reflected here — use `get_user_position` / `get_position_credits` for
+    /// the position system or `get_credits` for the fully merged total.
     pub fn get_stake(env: Env, user: Address) -> Result<Option<UserStake>, PoolError> {
         require_initialized(&env)?;
         bump_instance(&env);
@@ -3006,7 +3053,8 @@ impl FarmingPool {
             return Ok(None);
         };
         let current = env.ledger().sequence();
-        stake.credits_banked += compute_stake_accrual(&env, &user, &stake, current);
+        let accrued = compute_stake_accrual(&env, &user, &stake, current)?;
+        stake.credits_banked += accrued;
         stake.start_ledger = current;
         stake.credit_rate = read_credit_rate(&env);
         stake.multiplier = read_global_multiplier(&env);
@@ -3129,8 +3177,9 @@ impl FarmingPool {
         // even if the user holds historical banked credits (#778).
         let pending_withdrawable_credits = get_user_stake(&env, &user)
             .map(|stake| {
-                stake.credits_banked
-                    + compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                compute_stake_accrual(&env, &user, &stake, env.ledger().sequence())
+                    .map(|accrual| stake.credits_banked + accrual)
+                    .unwrap_or(stake.credits_banked)
             })
             .unwrap_or(0);
 
@@ -3773,7 +3822,7 @@ impl FarmingPool {
         let admin = get_admin(&env)?;
         admin.require_auth();
 
-        if users.len() > 50 {
+        if users.len() > MAX_WHITELIST_BATCH_SIZE {
             return Err(PoolError::BatchTooLarge);
         }
         if reward_per_user <= 0 {
@@ -4071,13 +4120,13 @@ impl FarmingPool {
             },
         };
 
-        Ok(compute_credits(
+        compute_credits(
             stake_amount,
             allocation_pct,
             new_multiplier,
             credit_rate,
             ledgers,
-        ))
+        )
     }
 
     /// Suggest how `user` could raise their reward multiplier.
@@ -4114,20 +4163,23 @@ impl FarmingPool {
             needs_migration,
             current_credits_per_ledger,
         ) = match get_user_stake(&env, &user) {
-            Some(stake) => (
-                true,
-                true,
-                stake.amount,
-                stake.multiplier,
-                stake.multiplier != global_multiplier || stake.credit_rate != live_credit_rate,
-                compute_credits(
+            Some(stake) => {
+                let credits = compute_credits(
                     stake.amount,
                     allocation_pct,
                     stake.multiplier,
                     stake.credit_rate,
                     1,
-                ),
-            ),
+                ).unwrap_or(0);
+                (
+                    true,
+                    true,
+                    stake.amount,
+                    stake.multiplier,
+                    stake.multiplier != global_multiplier || stake.credit_rate != live_credit_rate,
+                    credits,
+                )
+            },
             None => match get_position(&env, &user) {
                 Some(pos) => (
                     true,
@@ -4158,7 +4210,7 @@ impl FarmingPool {
                 global_multiplier,
                 live_credit_rate,
                 1,
-            )
+            ).unwrap_or(0)
         } else {
             current_credits_per_ledger
         };
@@ -4323,7 +4375,7 @@ impl FarmingPool {
 
         let current_ledger = env.ledger().sequence();
         let elapsed = current_ledger.saturating_sub(position.checkpoint_ledger);
-        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed);
+        let accrued = compute_credits(position.amount, 0, 1, position.credit_rate, elapsed)?;
 
         // Bank accrued credits and reset checkpoint.
         position.total_credits = position.total_credits.saturating_add(accrued);

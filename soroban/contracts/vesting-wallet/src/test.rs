@@ -176,7 +176,12 @@ fn test_double_initialize_returns_error() {
 #[test]
 fn test_token_getter_returns_initialized_token_address() {
     let t = setup(0, 100, 1_000);
-    assert_eq!(t.client.token(), t.token_address);
+    let stored_token = t.client.token();
+    assert_eq!(stored_token, t.token_address);
+    assert_eq!(
+        TokenClient::new(&t.env, &stored_token).balance(&t.contract_id),
+        1_000
+    );
 }
 
 #[test]
@@ -506,6 +511,24 @@ fn test_emergency_withdraw_returns_raw_balance_to_admin() {
     assert_eq!(t.token.balance(&t.contract_id), 0);
 }
 
+#[test]
+fn test_emergency_withdraw_after_partial_release_balances() {
+    // (#835) Beneficiary already claimed 500 of 1000 before the rescue; the
+    // remaining raw balance (500) goes to admin, and `releasable` must clamp
+    // to 0 rather than go negative now that vested is frozen below released.
+    let t = setup(0, 200, 1_000);
+    advance_ledgers(&t.env, 100); // 500 vested
+    t.client.release(); // beneficiary now holds 500, released_amount = 500
+
+    let returned = t.client.emergency_withdraw();
+
+    assert_eq!(returned, 500);
+    assert_eq!(t.token.balance(&t.admin), 500);
+    assert_eq!(t.token.balance(&t.beneficiary), 500);
+    assert_eq!(t.token.balance(&t.contract_id), 0);
+    assert_eq!(t.client.releasable(), 0);
+}
+
 // ── vested_amount / releasable tests ─────────────────────────────────────────
 
 #[test]
@@ -792,6 +815,28 @@ fn test_beneficiary_getter_tracks_transfer_beneficiary() {
 }
 
 #[test]
+fn test_transfer_beneficiary_requires_current_beneficiary_auth() {
+    let t = setup(50, 200, 1_000);
+    let new_beneficiary = Address::generate(&t.env);
+
+    t.env.mock_auths(&[MockAuth {
+        address: &t.admin,
+        invoke: &MockAuthInvoke {
+            contract: &t.contract_id,
+            fn_name: "transfer_beneficiary",
+            args: vec![&t.env, new_beneficiary.clone()],
+            sub_invokes: &[],
+        },
+    }]);
+
+    assert!(t
+        .client
+        .try_transfer_beneficiary(&new_beneficiary)
+        .is_err());
+    assert_eq!(t.client.beneficiary(), t.beneficiary);
+}
+
+#[test]
 fn test_update_vesting_schedule_changes_dates_without_reducing_vested_amount() {
     let t = setup(0, 200, 1_000);
     let mut schedule = t.client.get_vesting_schedule();
@@ -903,6 +948,22 @@ fn test_revoke_after_partial_release_only_returns_unvested() {
     assert_eq!(t.token.balance(&t.beneficiary), 500);
 
     // releasable = vested_frozen(500) - released(500) = 0
+    assert_eq!(t.client.releasable(), 0);
+}
+
+#[test]
+fn test_release_after_revoke_returns_frozen_amount_not_rejected() {
+    // (#833) `release()` has no revoked-state guard of its own: it must still
+    // succeed after revoke, paying out exactly the frozen vested amount still
+    // owed, not error and not pay out more than the frozen cap.
+    let t = setup_revocable(0, 200, 1_000);
+    advance_ledgers(&t.env, 100); // 500 vested
+    t.client.revoke(); // vested frozen at 500; admin gets the other 500 now
+
+    let released = t.client.release();
+
+    assert_eq!(released, 500);
+    assert_eq!(t.token.balance(&t.beneficiary), 500);
     assert_eq!(t.client.releasable(), 0);
 }
 
@@ -1813,4 +1874,20 @@ fn test_get_vesting_schedule_history_tracks_lifecycle_and_paginates() {
     assert_eq!(page.total, 2);
     assert_eq!(page.events.len(), 1);
     assert_eq!(page.events.get(0).unwrap().action, symbol_short!("revoked"));
+}
+
+#[test]
+fn test_vested_amount_at_cliff_equals_start_vs_cliff_equals_start_plus_one() {
+    // #831: `cliff == start` collapses to "no lockup" (vesting begins
+    // immediately, proportional to elapsed time), while `cliff == start + 1`
+    // must still hard-block vesting for the one ledger before the cliff is
+    // reached.
+    let no_cliff = setup(0, 100, 1_000);
+    advance_ledgers(&no_cliff.env, 1);
+    assert_eq!(no_cliff.client.vested_amount(), 10);
+
+    let one_ledger_cliff = setup(1, 100, 1_000);
+    assert_eq!(one_ledger_cliff.client.vested_amount(), 0);
+    advance_ledgers(&one_ledger_cliff.env, 1);
+    assert!(one_ledger_cliff.client.vested_amount() > 0);
 }

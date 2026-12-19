@@ -1966,12 +1966,22 @@ impl Factory {
     /// (the default hash for future `create_pool` calls) unchanged.
     ///
     /// Pool records keep a snapshot of the WASM hash they were deployed with.
+    /// The factory-level `pool_wasm_hash` getter is the default hash used for
+    /// future `create_pool` calls; it is not rewritten by this operation.
+    /// Clients reading an upgraded pool must use `get_pool(pool_id).wasm_hash`
+    /// (or the `pool_upg` event) to obtain that pool's current hash.
     /// When upgrading via this function:
     /// 1. The factory verifies caller is factory admin and that the target pool's admin matches.
     /// 2. Invokes the pool's `upgrade(new_wasm_hash)` entry point.
     /// 3. Updates the `PoolRecord.wasm_hash` in factory storage so registry queries reflect the change.
     /// 4. Updates the secondary `PoolsByWasmHash` index and increments `UpgradeCount`.
     /// 5. Emits a `pool_upg` event with old and new WASM hashes for full auditability.
+    ///
+    /// If `new_wasm_hash` matches the pool record's current `wasm_hash`, the
+    /// call returns `PoolUpgradeFailed` without invoking the pool. This error
+    /// code does not include either hash; clients that need to distinguish a
+    /// no-op upgrade from an invocation failure should compare the proposed
+    /// hash with the pool record's `wasm_hash` before calling.
     ///
     /// Furthermore, if the deployed pool does not support upgrades (e.g. an older
     /// deployment lacking an `upgrade` entry point) or if invocation fails, `try_invoke_contract`
@@ -2471,7 +2481,15 @@ impl Factory {
     /// `credit_rate` via `daily_rate_to_credit_rate` — see that function's
     /// docs for the conversion and its failure modes.
     ///
+    /// `min_stake_amount` values at or below zero are resolved to the factory's
+    /// `MIN_STAKE_AMOUNT` default (1_000_000 smallest asset units) before the
+    /// pool is initialized. Positive values are stored as supplied, subject to
+    /// the configured minimum and maximum bounds.
+    ///
     /// Returns `NotInitialized` if the factory has not been initialized.
+    /// On success the return value is the new pool's ID as a `u32` — the same
+    /// value published as `pool_id` in the `pool_crtd` event — not a `u64`.
+    /// IDs are assigned monotonically from `0`.
     /// The pool's admin is fixed to this factory's admin *at creation time*.
     /// A later `transfer_admin` on the factory does not retroactively change
     /// any already-deployed pool's admin — each pool is administered

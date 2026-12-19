@@ -45,6 +45,20 @@ fn advance_ledgers(env: &Env, by: u32) {
 }
 
 #[test]
+fn test_batch_add_to_whitelist_limit_error_uses_exported_maximum() {
+    let t = setup();
+    let mut users = soroban_sdk::Vec::new(&t.env);
+    for _ in 0..=MAX_WHITELIST_BATCH_SIZE {
+        users.push_back(Address::generate(&t.env));
+    }
+
+    assert_eq!(
+        t.client.try_batch_add_to_whitelist(&users),
+        Err(Ok(PoolError::BatchTooLarge))
+    );
+}
+
+#[test]
 fn test_tier_multiplier_thresholds() {
     let t = setup();
 
@@ -456,6 +470,61 @@ fn test_set_global_multiplier_emits_audit_event() {
     assert!(matched, "mult_set audit event was not published");
 }
 
+#[test]
+fn test_set_global_multiplier_preserves_banked_credits() {
+    let t = setup();
+    let user = boosted_staker(&t);
+    let token = StellarAssetClient::new(&t.env, &t.token_address);
+    token.mint(&user, &STAKE_AMOUNT);
+    t.client.lock_assets(&user, &STAKE_AMOUNT);
+    advance_ledgers(&t.env, 10);
+    t.client.pause();
+    t.client.emergency_withdraw(&user);
+
+    let banked_before = t.client.get_banked_credits_split(&user).unwrap();
+    let total_banked_before = t.client.total_banked_credits().unwrap();
+    assert!(banked_before.position_credits > 0);
+    assert!(banked_before.stake_credits > 0);
+
+    t.client.set_global_multiplier(&3u32);
+
+    let banked_after = t.client.get_banked_credits_split(&user).unwrap();
+    assert_eq!(banked_after.position_credits, banked_before.position_credits);
+    assert_eq!(banked_after.stake_credits, banked_before.stake_credits);
+    assert_eq!(t.client.total_banked_credits().unwrap(), total_banked_before);
+}
+
+#[test]
+fn test_propose_admin_emits_cancellation_event_on_overwrite_and_cancel() {
+    use soroban_sdk::{testutils::Events, IntoVal};
+
+    let t = setup();
+    let admin = get_admin(&t.env).unwrap();
+    let first_proposal = Address::generate(&t.env);
+    let second_proposal = Address::generate(&t.env);
+
+    t.client.propose_admin(&first_proposal);
+    t.client.propose_admin(&second_proposal);
+    t.client.propose_admin(&admin);
+
+    let events = t.env.events().all();
+    let has_cancellation = |cancelled_admin: &Address| {
+        events.iter().any(|(_, topics, data)| {
+            let expected_topics = soroban_sdk::vec![
+                &t.env,
+                symbol_short!("pool").into_val(&t.env),
+                symbol_short!("adm_cnl").into_val(&t.env),
+            ];
+            let expected_data: soroban_sdk::Val =
+                (admin.clone(), cancelled_admin.clone()).into_val(&t.env);
+            topics == expected_topics && data == expected_data
+        })
+    };
+
+    assert!(has_cancellation(&first_proposal), "overwritten admin was not indexed");
+    assert!(has_cancellation(&second_proposal), "cancelled admin was not indexed");
+}
+
 // ── Issue #706: get_multiplier_history ────────────────────────────────────────
 
 #[test]
@@ -727,4 +796,55 @@ fn test_set_boost_distinguishes_zero_vs_over_100_allocation() {
 
     t.client.set_boost(&user, &1u32);
     t.client.set_boost(&user, &100u32);
+}
+
+#[test]
+fn test_total_distributed_credits_counts_emergency_withdraw_accrual() {
+    // #830: emergency_withdraw's checkpoint() call must still add the
+    // accrued-since-last-checkpoint credits into the lifetime
+    // TotalDistributedCredits counter, same as a normal unstake would.
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &STAKE_AMOUNT);
+    t.client.stake(&user, &STAKE_AMOUNT);
+    advance_ledgers(&t.env, 10);
+
+    let before = t.client.total_distributed_credits();
+    t.client.pause();
+    t.client.emergency_withdraw(&user);
+    let after = t.client.total_distributed_credits();
+
+    assert!(after > before);
+}
+
+#[test]
+fn test_user_stake_ttl_extended_after_partial_unstake() {
+    // #829: a partial unstake (stake.amount stays > 0, re-stored via
+    // set_user_stake) must keep refreshing the entry's TTL just like a full
+    // stake/unstake does, not leave it on a stale extension from before.
+    let t = setup();
+    let user = Address::generate(&t.env);
+    StellarAssetClient::new(&t.env, &t.token_address).mint(&user, &STAKE_AMOUNT);
+    t.client.stake(&user, &STAKE_AMOUNT);
+
+    advance_ledgers(&t.env, USER_TTL_THRESHOLD + 1);
+    t.client.unstake(&user, &(STAKE_AMOUNT / 2));
+
+    let ttl = user_map_ttl(&t.env, &t.client.address, &DataKey::UserStake(user));
+    assert_eq!(ttl, USER_TTL_EXTEND_TO);
+}
+
+#[test]
+fn test_get_credit_rate_history_offset_at_last_index() {
+    // #828: offset == total - 1 must still return the final event, not an
+    // empty page, since the loop condition is `i < total`, not `i < total - 1`.
+    let t = setup();
+    t.client.set_credit_rate(&2_000i128);
+    t.client.set_credit_rate(&3_000i128);
+
+    let total = t.client.get_credit_rate_history(&0u32, &10u32).total;
+    let page = t.client.get_credit_rate_history(&(total - 1), &10u32);
+
+    assert_eq!(page.events.len(), 1);
+    assert_eq!(page.total, total);
 }
