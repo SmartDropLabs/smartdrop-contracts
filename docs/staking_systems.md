@@ -73,6 +73,15 @@ A `UserStake` stores a snapshot of the global multiplier and credit rate (`multi
 - It moves no funds, so it is allowed while the pool is paused. It is recorded in the admin action log as `mult_mig` and emits `(boost, mult_mig)` ([events](events.md)).
 - It cannot repair credits already mis-attributed by earlier changes, so operators who want exact accrual should migrate affected users (for example large stakers) **before** the next multiplier change, one `migrate_multiplier` call per user.
 
+### 3.4 Multiplier and credit-rate ceilings
+
+Sanity ceilings on the multiplier / credit-rate path (see #89). Out-of-range values are rejected with a typed error before any state change.
+
+| Constant | Value | Enforced by | Error |
+| :--- | :--- | :--- | :--- |
+| `MAX_GLOBAL_MULTIPLIER` | `1_000` | `initialize`, `set_global_multiplier` | `InvalidGlobalMultiplier` (`4`) when `multiplier == 0` or `> 1_000` |
+| `MAX_CREDIT_RATE` | `100_000_000` | `initialize`, `set_credit_rate` | `InvalidCreditRate` (`3`) when `rate <= 0` or `> 100_000_000` |
+
 ---
 
 ## 4. Emergency Withdrawals & Pause Lifecycle
