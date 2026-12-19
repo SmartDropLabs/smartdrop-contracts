@@ -28,6 +28,17 @@ Both systems can coexist within the same deployed pool instance, and users may p
 
 ---
 
+## 2a. `min_stake` applies to the resulting position (SDK note)
+
+**Integrators:** `min_stake_amount` is validated against the caller's *resulting total* (`existing + amount`), **not** against the top-up delta alone. Do not require `amount >= min_stake` on every deposit call.
+
+- A top-up **smaller** than `min_stake` succeeds when the resulting total still meets the minimum — e.g. existing `100` + top-up `450` with `min_stake = 500` → total `550`, accepted.
+- A top-up is rejected with `BelowMinimumStake` when the resulting total is still below `min_stake` — e.g. after `set_min_stake_amount` raised the floor above an existing position.
+
+The same rule applies to `lock_assets` top-ups of an existing `Position`.
+
+---
+
 ## 3. Accrual Formulas
 
 ### 3.1 Time-Locked Position Accrual (`Position`)
