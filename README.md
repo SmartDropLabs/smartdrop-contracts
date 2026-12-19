@@ -64,6 +64,18 @@ SOURCE=alice ADMIN=G... make deploy-testnet
 
 On success, `.contract-ids.json` contains the factory contract ID and installed pool WASM hash (gitignored).
 
+### Testnet contract addresses
+
+Record deployed testnet addresses here after deployment. The local
+`.contract-ids.json` file is gitignored, so publishing an address in this table
+is a separate step.
+
+| Contract | Testnet contract ID | Notes |
+|----------|---------------------|-------|
+| Factory | `<FACTORY_CONTRACT_ID>` | Written to `.contract-ids.json` by `make deploy-testnet`. |
+| Farming pool instance | `<FARMING_POOL_CONTRACT_ID>` | Each pool has its own address; record the address returned by `create_pool` or emitted in `pool_crtd`. |
+| Vesting wallet | `<VESTING_WALLET_CONTRACT_ID>` | Standalone deployment; add an entry for each wallet. |
+
 `apply_changes.sh` at the repo root is unrelated to this build/test/deploy flow:
 it's a one-off helper tied to issues #670–#673 that only prints which files to
 edit manually; it doesn't build or apply anything itself. Use the `make`
