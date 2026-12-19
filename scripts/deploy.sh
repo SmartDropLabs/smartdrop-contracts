@@ -55,6 +55,11 @@ toml_value() {
   ' "$STELLAR_TOML"
 }
 
+[[ -n "${NETWORK:-}" ]] || die "NETWORK must be set"
+[[ -n "${SOURCE:-}" ]] || die "SOURCE must be set"
+[[ -n "${STELLAR_TOML:-}" ]] || die "STELLAR_TOML must be set"
+[[ -n "${CONTRACT_IDS_FILE:-}" ]] || die "CONTRACT_IDS_FILE must be set"
+
 require_cmd stellar
 
 case "$NETWORK" in
