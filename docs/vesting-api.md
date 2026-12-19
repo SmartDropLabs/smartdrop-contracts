@@ -153,8 +153,16 @@ emits nothing, so an indexer never records a release that did not happen.
 | Field | Rust Type | Description |
 | :--- | :--- | :--- |
 | `beneficiary` | `Address` | Address that received the tokens. |
-| `releasable` | `i128` | Amount transferred by **this** call. |
-| `released_total` | `i128` | Cumulative released total **after** this call. |
+| `releasable` | `i128` | Per-release amount transferred by **this** call. |
+| `released_total` | `i128` | Cumulative total released **after** this call (per-release amounts summed so far). |
+
+**Cumulative vs per-release amount.** The payload carries two amounts with
+different semantics: `releasable` is the per-release amount — what this single
+call transferred — while `released_total` is the cumulative total, the running
+sum of every release through this call. For a 1000-token schedule, a first
+release of 500 emits `(beneficiary, 500, 500)` and a later release of 250
+emits `(beneficiary, 250, 750)`. Use `releasable` for per-call amounts and
+`released_total` for progress; do not sum `releasable` yourself.
 
 > The third field (`released_total`) is part of the published payload.
 > `docs/events.md` previously listed only two fields; the tuple has always had
