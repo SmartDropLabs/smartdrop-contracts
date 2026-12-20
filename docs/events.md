@@ -135,8 +135,8 @@ Emitted by the internal credit checkpoint when accrued credits are banked — fr
 | Field | Rust Type | Description |
 | :--- | :--- | :--- |
 | `user` | `Address` | The user whose stake or position was checkpointed. |
-| `accrued` | `i128` | Credits accrued since the previous checkpoint and banked by this call. |
-| `total` | `i128` | The user's banked credit total after this checkpoint (`UserStake.credits_banked` or `Position.total_credits`). |
+| `accrued` | `i128` | Credits accrued since the previous checkpoint and banked by this call. **Units in wei (10^-7 tokens)**. |
+| `total` | `i128` | The user's banked credit total after this checkpoint (`UserStake.credits_banked` or `Position.total_credits`). **Units in wei (10^-7 tokens)**. |
 
 ### `paused`
 Emitted by `pause`.

@@ -309,4 +309,97 @@ reentry traps the whole call and no partial position survives).
 Last Updated: 2024-01-01  
 Fixed Issues: #357, #358, #363, #364, #398 (verification + docs), #406 (audit + regression test)
 
+---
+
+## Revocable Vesting Schedules — Trust Model
+
+### Overview
+
+The vesting-wallet contract supports **revocable vesting schedules** where an
+`admin` can terminate the schedule and return unvested funds, even after a
+beneficiary has begun receiving tokens. This is a powerful feature for
+corporate equity vesting, grants, and other conditional distributions.
+
+### Key Security Properties
+
+1. **Admin-only revocation**  
+   Only the current `admin` address (set during `initialize`) may invoke
+   `revoke()`. The beneficiary cannot revoke their own schedule. This is
+   enforced via `admin.require_auth()` before any state change.
+
+2. **One-time revocation**  
+   A schedule can be revoked at most once. After revocation, all subsequent
+   calls to `revoke()` reject with `AlreadyRevoked`. Revocation is irreversible.
+
+3. **Beneficiary retains vested rights**  
+   Revocation does **not** seize tokens the beneficiary has already earned.
+   Only **unvested** funds are returned to the admin. This protects against
+   malicious or hostile revocation after tokens have been earned.
+
+   ```
+   Upon revoke():
+     vested_at_revocation = vested_amount(now)  // e.g., 50% of total
+     released_so_far = released_amount()         // e.g., 10% already claimed
+     
+     beneficiary_keeps = vested_at_revocation - released_so_far
+     admin_recovers   = total_amount - vested_at_revocation
+   ```
+
+4. **Vested amount is frozen**  
+   After revocation, `vested_amount()` returns the amount vested at the moment
+   of revocation and never increases again, even if the beneficiary does not
+   claim it immediately. This prevents an admin from revoking mid-release and
+   then claiming the beneficiary cannot collect what they had already earned.
+
+### Design Implications
+
+**When to use revocable schedules:**
+- Conditional grants (employees, consultants) where the organization reserves
+  the right to terminate and recover uncommitted funds.
+- Performance-based vesting where non-performance can trigger revocation.
+- Escrow or bridge distributions where the recipient must meet future milestones.
+
+**When NOT to use revocable schedules:**
+- Irrevocable commitments or promises (use `revocable: false`).
+- Charitable or philanthropic distributions (use `revocable: false`).
+- Any scenario where the beneficiary has earned permanent rights.
+
+### Admin Key Compromise
+
+If the `admin` key is compromised, an attacker can:
+- Revoke any schedule and seize all unvested funds (up to the cliff).
+- Transfer admin rights to a different address.
+
+Mitigation:
+- Rotate `admin` using `transfer_admin()` if compromise is suspected.
+- Use a multi-sig or time-lock contract as the `admin` to require multiple
+  approvals for sensitive operations.
+- Audit `transfer_admin` and `revoke` events off-chain for unexpected activity.
+
+### Events and Audit Trail
+
+- **`revoked`**: Emitted when a schedule is revoked. Contains the vested and
+  unvested amounts at the time of revocation, so auditors can verify the
+  recovery was correct.
+- **`adm_xfr`**: Emitted when admin rights transfer. Monitor for unexpected
+  transfers.
+- **`sched_upd` / `vest_acc`**: Emitted for schedule changes (not revocations).
+  Can be used to track modifications.
+
+### Testing
+
+Verify revocation security with:
+```bash
+cargo test --package vesting-wallet revoke
+```
+
+Key test cases:
+- ✅ Non-admin cannot revoke
+- ✅ Vested tokens remain claimable by beneficiary after revocation
+- ✅ Unvested funds are returned to admin
+- ✅ Revocation is one-time (second attempt rejected)
+- ✅ Revoked schedule cannot be accelerated or updated
+
+
+
 
