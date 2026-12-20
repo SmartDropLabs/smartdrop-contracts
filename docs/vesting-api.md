@@ -291,3 +291,13 @@ This contract is standalone and `initialize` is **not** bound to the deploying
 account, so an uninitialized wallet can be front-run and permanently occupied by
 another caller. Deploy and initialize in one atomic transaction and never expose
 an uninitialized wallet between transactions.
+
+## Revoke Accounting (Partial Releases)
+
+When `revoke()` executes after one or more partial releases:
+
+- **`vested_amount` (frozen):** Captured and frozen at the revocation ledger (or `0` after `emergency_withdraw`).
+- **`released_amount` (unchanged):** Remains equal to the cumulative amount already transferred to the beneficiary prior to revocation.
+- **`releasable_amount` (remaining claimable vested tokens):** Computed with saturating subtraction clamped at zero:
+  - `releasable_amount = max(0, vested_amount - released_amount)`
+- **Unvested / revoked balance:** Any tokens above `vested_amount` are no longer claimable by the beneficiary after revocation; previously released tokens (`released_amount`) are never clawed back.
