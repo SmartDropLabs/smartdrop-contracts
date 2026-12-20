@@ -38,6 +38,8 @@ Emitted by `transfer_admin` when the factory admin is rotated.
 | `old_admin` | `Address` | The outgoing administrator. |
 | `new_admin` | `Address` | The incoming administrator. |
 
+The old/new administrator field names are `old_admin` (first tuple element) and `new_admin` (second), so indexers can label both ends of the transfer directly from the payload rather than inferring direction.
+
 ### `pool_upg`
 Emitted by `upgrade_pool` after hot-swapping one registered pool's WASM.
 
@@ -184,6 +186,8 @@ Emitted by `transfer_admin` when the pool admin is rotated.
 | :--- | :--- | :--- |
 | `old_admin` | `Address` | The outgoing administrator. |
 | `new_admin` | `Address` | The incoming administrator. |
+
+The old/new administrator field names are `old_admin` (first tuple element) and `new_admin` (second), so indexers can label both ends of the transfer directly from the payload rather than inferring direction.
 
 ### `upgraded`
 Emitted by `upgrade` just before the contract's own WASM is updated.
@@ -342,3 +346,5 @@ Emitted by `transfer_admin` when the vesting wallet admin is rotated.
 | :--- | :--- | :--- |
 | `old_admin` | `Address` | The outgoing administrator. |
 | `new_admin` | `Address` | The incoming administrator. |
+
+The old/new administrator field names are `old_admin` (first tuple element) and `new_admin` (second), so indexers can label both ends of the transfer directly from the payload rather than inferring direction.

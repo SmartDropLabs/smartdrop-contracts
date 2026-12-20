@@ -471,6 +471,23 @@ fn test_set_global_multiplier_emits_audit_event() {
 }
 
 #[test]
+/// **Split Invariant:** When a user holds both a `Position` (time-locked) and a `UserStake`
+/// (flexible boosted) concurrently, `emergency_withdraw` banks their accrued credits in
+/// separate tallies (`position_credits` and `stake_credits`). This split preserves the
+/// accrual history so that UI, analytics, and audit reports can correctly attribute
+/// where credits came from without losing information.
+///
+/// **Proof:** This test demonstrates the invariant by:
+/// 1. Creating a user who staked (flexible system) and locked (time-locked system).
+/// 2. Calling `emergency_withdraw` to exit both positions atomically.
+/// 3. Reading back the banked credits split before and after a multiplier change.
+/// 4. Verifying that `position_credits` and `stake_credits` remain unchanged even as
+///    the global multiplier is modified (which would have affected future accrual if the
+///    stake were still active).
+///
+/// **Requirement (#145):** Indexers and downstream systems must treat the split as immutable
+/// once banked. The union `position_credits + stake_credits` equals the total earned, but
+/// breaking down by origin system is irreversible.
 fn test_set_global_multiplier_preserves_banked_credits() {
     let t = setup();
     let user = boosted_staker(&t);
