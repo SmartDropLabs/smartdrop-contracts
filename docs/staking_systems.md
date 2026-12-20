@@ -37,6 +37,19 @@ Both systems can coexist within the same deployed pool instance, and users may p
 
 The same rule applies to `lock_assets` top-ups of an existing `Position`.
 
+## 2b. Lock vs. Stake Credit Paths
+
+| Aspect | Lock Credit Path (`Position`) | Stake Credit Path (`UserStake`) |
+| :--- | :--- | :--- |
+| **Entry Points** | `lock_assets`, `unlock_assets` | `stake`, `unstake`, `set_boost` |
+| **Ledger Delta Basis** | `current_ledger - checkpoint_ledger` | `current_ledger - start_ledger` (since last checkpoint) |
+| **Banked Credits Field** | `total_credits` | `credits_banked` |
+| **Multiplier Handling** | Fixed standard accrual (no boost multiplier) | Snapshot of global `multiplier` and `credit_rate` at checkpoint |
+| **Checkpoint Refresh** | On lock/unlock position mutations | On `stake`, `unstake`, `set_boost`, or admin `migrate_multiplier(user)` |
+| **Read / Query APIs** | `calculate_credits(user)`, `get_position_credits(user)` | `get_stake_credits(user)` |
+| **Combined Total** | `get_credits(user)` aggregates both credit paths | `get_credits(user)` aggregates both credit paths |
+| **Pause / Migration Behavior** | Time-locked by `min_lock_period`; not targeted by `migrate_multiplier` | `migrate_multiplier(user)` is allowed while paused (no-op if already synced) |
+
 ---
 
 ## 3. Accrual Formulas
