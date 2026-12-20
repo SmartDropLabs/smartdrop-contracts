@@ -387,6 +387,10 @@ impl VestingWallet {
     /// ledger), and `TotalAmountTooLarge` if `total_amount` exceeds the ceiling
     /// the vesting formula can handle (which takes precedence). `import_vesting`
     /// applies the same limits (#684).
+    /// Panics if `start_ledger` is in the past (`start_ledger < env.ledger().sequence()`):
+    /// schedules cannot backdate vesting starts into already-elapsed ledgers, which
+    /// would cause retroactive vesting or misalign cliff and revocation accounting.
+    ///
     pub fn initialize(
         env: Env,
         beneficiary: Address,
