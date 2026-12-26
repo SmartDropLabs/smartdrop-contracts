@@ -1127,6 +1127,13 @@ impl VestingWallet {
                 &amount,
             );
         }
+
+        #[allow(deprecated)]
+        env.events().publish(
+            (symbol_short!("vest"), symbol_short!("emrg_wd")),
+            (admin, token, amount),
+        );
+
         Ok(amount)
     }
 

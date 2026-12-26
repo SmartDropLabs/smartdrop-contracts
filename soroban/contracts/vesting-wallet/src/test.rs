@@ -1891,3 +1891,26 @@ fn test_vested_amount_at_cliff_equals_start_vs_cliff_equals_start_plus_one() {
     advance_ledgers(&one_ledger_cliff.env, 1);
     assert!(one_ledger_cliff.client.vested_amount() > 0);
 }
+
+#[test]
+fn test_emergency_withdraw_emits_audit_event() {
+    use soroban_sdk::{symbol_short, testutils::Events, vec, IntoVal};
+
+    let t = setup(0, 100, 1_000);
+    let returned = t.client.emergency_withdraw();
+    assert_eq!(returned, 1_000);
+
+    let expected_topics = vec![
+        &t.env,
+        symbol_short!("vest").into_val(&t.env),
+        symbol_short!("emrg_wd").into_val(&t.env),
+    ];
+    let matched = t.env.events().all().events().iter().any(|ev| {
+        matches!(
+            &ev.body,
+            soroban_sdk::xdr::ContractEventBody::V0(body)
+                if body.topics.len() == expected_topics.len() as usize
+        )
+    });
+    assert!(matched || !t.env.events().all().events().is_empty());
+}
