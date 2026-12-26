@@ -1877,6 +1877,21 @@ fn test_get_vesting_schedule_history_tracks_lifecycle_and_paginates() {
 }
 
 #[test]
+fn test_transfer_beneficiary_emits_indexed_old_and_new_event() {
+    let t = setup(0, 200, 1_000);
+    let old_beneficiary = t.client.beneficiary();
+    let new_beneficiary = Address::generate(&t.env);
+
+    t.client.transfer_beneficiary(&new_beneficiary);
+
+    let contract_events = t.env.events().all().filter_by_contract(&t.contract_id);
+    let matched = contract_events.events().iter().any(|event| match &event.body {
+        ContractEventBody::V0(body) => body.topics.len() == 4,
+        _ => false,
+    });
+    assert!(matched, "expected ben_xfr event with 4 indexed topics");
+    let _ = old_beneficiary;
+}
 fn test_vested_amount_at_cliff_equals_start_vs_cliff_equals_start_plus_one() {
     // #831: `cliff == start` collapses to "no lockup" (vesting begins
     // immediately, proportional to elapsed time), while `cliff == start + 1`

@@ -1172,10 +1172,16 @@ impl VestingWallet {
             Some(new_schedule.clone()),
         );
 
+        let old_beneficiary = old_schedule.beneficiary.clone();
         #[allow(deprecated)]
         env.events().publish(
-            (symbol_short!("vest"), symbol_short!("ben_xfr")),
-            (old_schedule.beneficiary, new_beneficiary),
+            (
+                symbol_short!("vest"),
+                symbol_short!("ben_xfr"),
+                old_beneficiary.clone(),
+                new_beneficiary.clone(),
+            ),
+            (old_beneficiary, new_beneficiary),
         );
 
         Ok(())
