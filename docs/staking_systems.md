@@ -9,6 +9,15 @@ The SmartDrop `FarmingPool` smart contract provides two staking models tailored 
 
 Both systems can coexist within the same deployed pool instance, and users may participate in either or both concurrently.
 
+### Two Distinct State Predicates
+
+A user's staking state is determined by exactly two independent predicates, each defining membership in its own system:
+
+- **Predicate A: `is_locked_staker(user)`** — user has a non-empty `Position` in persistent storage at `DataKey::UserPosition(user)`. When true, the user participates in the **lock/unlock system**. Deposits are time-locked and subject to `min_lock_period` constraints. Credits accrue via `checkpoint_position`.
+- **Predicate B: `is_flexible_staker(user)`** — user has a non-empty `UserStake` in persistent storage at `DataKey::UserStake(user)`. When true, the user participates in the **boost/stake system**. Deposits are flexible with no lock period. Credits accrue via `get_stake_credits` and multiply by the boost allocation and global multiplier.
+
+A user can satisfy both predicates simultaneously (participating in both systems), exactly one (locked-only or flexible-only), or neither (no active stake). The contract refers to union of these predicates as `is_user_staked(user) = is_locked_staker(user) ∨ is_flexible_staker(user)`, which controls access to functions like `get_all_positions` iteration and emergency exit eligibility.
+
 ---
 
 ## 2. Comparison & Feature Matrix
@@ -124,7 +133,30 @@ not sufficient.
 
 ---
 
-## 4a. Why the Boost/Stake system has no minimum lock period
+## 4a. Banked Credits Split Invariant
+
+When a user participates in both the **lock/unlock system** (Predicate A: `is_locked_staker`) and the **boost/stake system** (Predicate B: `is_flexible_staker`), their accrued credits are **kept separate by origin** when emergency-exited or restored.
+
+### The Split Invariant
+
+**Invariant:** `BankedCreditTotals { position_credits, stake_credits }` preserves the accrual history by keeping credits earned from each system in a separate tally. Once banked (by `emergency_withdraw`, `restore_banked_credits`, or policy migration), this split is immutable.
+
+**Rationale (#145):** A user who held both systems concurrently cannot later deduce which portion of a merged total came from which system. UI, analytics, and audit reports need this granularity to correctly charge back rewards, track staker participation, or analyze engagement by system. Merging the totals would permanently lose this information.
+
+**Verification:** Test [`test_set_global_multiplier_preserves_banked_credits`](soroban/contracts/farming-pool/src/test.rs#L473) demonstrates the invariant:
+- A user is set up with both a `Position` and a `UserStake` concurrently.
+- `emergency_withdraw` is called, banking credits from both systems.
+- Subsequent multiplier changes do not alter the banked split (they cannot, since the user is no longer staked).
+- The union `position_credits + stake_credits` equals the total returned by `get_banked_credits(user)`.
+
+**Contract Guarantees:**
+- `get_banked_credits_split(user)` always returns `Some(banked)` where `banked.position_credits >= 0` and `banked.stake_credits >= 0`.
+- `get_banked_credits(user)` returns the sum `position_credits + stake_credits` (or 0 if no banked entry exists).
+- Calling `set_global_multiplier` or `set_credit_rate` while a user's stake is active affects future accrual; it does not retroactively alter banked totals.
+
+---
+
+## 4b. Why the Boost/Stake system has no minimum lock period
 
 The flexible `UserStake` system deliberately does **not** enforce a lock period like the `Position` system does (`stake`/`unstake` vs `lock_assets`/`unlock_assets`). This is a documented design decision, not an oversight ([#169](https://github.com/SmartDropLabs/smartdrop-contracts/issues/169)):
 

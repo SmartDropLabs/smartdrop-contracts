@@ -87,22 +87,49 @@ pub struct UserStake {
 /// Recorded state for a user's locking position in the time-locked staking system.
 ///
 /// `Position` enforces a mandatory minimum lock duration (`min_lock_period`), preventing
-/// withdrawals via `unlock_assets` until `unlock_ledger` is reached. Adding to an existing
-/// position extends `unlock_ledger` to the later of its current value and a fresh lock period
-/// from the top-up ledger. Accrual is calculated using `amount * credit_rate * elapsed`.
-/// Emits structured `locked` and `unlocked` events.
-/// Users interact via `lock_assets`, `unlock_assets`, `calculate_credits`, and `get_user_position`.
+/// withdrawals via [`unlock_assets`](crate::FarmingPool::unlock_assets) until `unlock_ledger`
+/// is reached. Adding to an existing position extends `unlock_ledger` to the later of its
+/// current value and a fresh lock period from the top-up ledger. Accrual is calculated
+/// using `amount * credit_rate * elapsed_ledgers`.
+///
+/// **State Predicate:** A user has an active locked position when `DataKey::UserPosition`
+/// is present in persistent storage. See [`get_user_position`](crate::FarmingPool::get_user_position)
+/// to query the current position for a user.
+///
+/// **Credit Accrual:** Per-ledger interest accrues based on [`checkpoint_ledger`](Position::checkpoint_ledger)
+/// and [`credit_rate`](Position::credit_rate). Accrual is settled and banked by calling [`unlock_assets`](crate::FarmingPool::unlock_assets),
+/// [`emergency_withdraw`](crate::FarmingPool::emergency_withdraw), or during a top-up via [`lock_assets`](crate::FarmingPool::lock_assets).
+///
+/// **Events:** [`lock_assets`](crate::FarmingPool::lock_assets) emits `(pool, locked)`;
+/// [`unlock_assets`](crate::FarmingPool::unlock_assets) emits `(pool, unlocked)`.
+/// See [`docs/events.md`](https://github.com/SmartDropLabs/smartdrop-contracts/blob/main/docs/events.md)
+/// for the full event schema.
+///
+/// **TypeScript SDK:** All fields are numeric primitives except timestamps (use
+/// `checkpoint_ledger` for ledger-based timing, convert via chain's historical ledger
+/// data for wall-clock time).
 #[contracttype]
 #[derive(Clone, Debug)]
 pub struct Position {
+    /// Amount of tokens locked in this position, in the smallest asset unit (e.g. stroops for USDC).
     pub amount: i128,
+    /// Ledger sequence at which this position was originally created.
     pub lock_ledger: u32,
-    /// Earliest ledger at which the whole position may be unlocked. Top-ups
-    /// extend this to at least a fresh minimum lock period from the top-up.
+    /// Earliest ledger at which the whole position may be unlocked. Top-ups extend this to
+    /// at least a fresh [`min_lock_period`](crate::FarmingPool::set_min_lock_period) from the top-up ledger.
+    /// Cannot be unlocked before this ledger.
     pub unlock_ledger: u32,
+    /// Ledger sequence of the most recent [`checkpoint_position`] call, used to compute
+    /// accrued credits since the last checkpoint. Checkpoint ledger is updated by [`lock_assets`],
+    /// [`unlock_assets`], and [`emergency_withdraw`].
     pub checkpoint_ledger: u32,
+    /// Cumulative credits banked after all previous checkpoints. New accrual is added to this
+    /// value at each checkpoint. Retrievable via [`calculate_credits`](crate::FarmingPool::calculate_credits).
     pub total_credits: i128,
-    /// Credit rate snapshot used for accrual since `checkpoint_ledger`.
+    /// Credit rate snapshot (per-ledger accrual rate) captured at the last checkpoint.
+    /// Used to calculate new accrual: `delta = amount * credit_rate * elapsed_ledgers`.
+    /// Rate is updated from the pool's current [`set_credit_rate`](crate::FarmingPool::set_credit_rate)
+    /// on each checkpoint.
     pub credit_rate: i128,
 }
 
