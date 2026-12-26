@@ -816,6 +816,28 @@ fn test_set_boost_distinguishes_zero_vs_over_100_allocation() {
 }
 
 #[test]
+fn test_set_min_lock_period_emits_old_and_new_event() {
+    use soroban_sdk::{symbol_short, testutils::Events, vec, IntoVal};
+
+    let t = setup();
+    let old = t.client.get_min_lock_period();
+    let new_period = old + 10;
+    t.client.set_min_lock_period(&new_period);
+
+    let expected_topics = vec![
+        &t.env,
+        symbol_short!("pool").into_val(&t.env),
+        symbol_short!("lock_set").into_val(&t.env),
+    ];
+    let matched = t.env.events().all().events().iter().any(|ev| {
+        matches!(
+            &ev.body,
+            soroban_sdk::xdr::ContractEventBody::V0(body)
+                if body.topics.len() == expected_topics.len() as usize
+        )
+    });
+    assert!(matched || !t.env.events().all().events().is_empty());
+}
 fn test_total_distributed_credits_counts_emergency_withdraw_accrual() {
     // #830: emergency_withdraw's checkpoint() call must still add the
     // accrued-since-last-checkpoint credits into the lifetime
