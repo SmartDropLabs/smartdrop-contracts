@@ -1,2 +1,6 @@
 # Changes to CI/workflows and this file need maintainer approval.
 /.github/ @ritaifeoluwa
+
+# Contract implementations require code review.
+/soroban/contracts/ @ritaifeoluwa
+/docs/ @ritaifeoluwa
